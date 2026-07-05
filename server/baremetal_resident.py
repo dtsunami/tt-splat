@@ -176,14 +176,18 @@ class BareMetalResidentTrainer:
         """One fully-on-device step. Returns (loss: float, img: np.float32 [SIZE,SIZE,3]).
         Stage 0: `cam` is unused (orthographic identity); `gt` is resampled to the SIZE×SIZE tile."""
         SP = self._SP
-        gs = self._scene_from_x280()
+        _c = time.perf_counter; _t0 = _c()
+        gs = self._scene_from_x280()                               # B: (x280 projection lands here)
+        _tB = _c()
         fwd = SP.render_ondevice(self._coord, ctx=self._ctx, k=self.N, size=SIZE, gs=gs,
                                  order=self.order, prebuilt=True, verbose=False)
         rgb = fwd["rgb"]                                            # [SIZE*SIZE][3]
+        _tR = _c()
         tgt = self._resample_gt(gt)                                 # [SIZE*SIZE][3]
         P = SIZE * SIZE
         mse = sum((rgb[p][ch] - tgt[p][ch]) ** 2 for p in range(P) for ch in range(3)) / (P * 3)
         dLdC = [[2.0 * (rgb[p][ch] - tgt[p][ch]) / (P * 3) for ch in range(3)] for p in range(P)]
+        _tL = _c()
 
         bw = SP.backward_ondevice(self._coord, fwd, dLdC, ctx=self._ctx, prebuilt=True, verbose=False)
         dLdpsi, dLdop, dLdcol = bw["dLdpsi"], bw["dLdop"], bw["dLdcolor"]     # sorted order
@@ -192,17 +196,23 @@ class BareMetalResidentTrainer:
             gradin.append([dLdpsi[0][2 * i], dLdpsi[1][2 * i], dLdpsi[2][2 * i],
                            dLdpsi[1][2 * i + 1], dLdpsi[2][2 * i + 1],
                            dLdop[i], dLdcol[i][0], dLdcol[i][1], dLdcol[i][2]])
+        _tA = _c()
 
         self.adam.t += 1
         self._x.wr(0, G_GRAD, [_fb(gradin[i][j]) for i in range(self.N) for j in range(9)])
         self._x.wr(0, G_HDR, self._header(self.adam.t))            # pushes lr[9] + betas (config-plumbed)
         self._x.wr(0, G_DOOR, [self.adam.t])                       # ring the x280
-        t0 = time.time()
         for _ in range(80):
             if self._x.rd(0, G_DONE) == self.adam.t:
                 break
             time.sleep(0.02)
-        self.step_log = [{"total_ms": (time.time() - t0) * 1e3}]
+        _tC = _c()
+        # per-stage wall (ms) in the resident-path schema the dashboard renders (B/raster/loss/A/C/step).
+        # B=projection (host orthographic today ~0; the x280 camera projection will land here); D (proj
+        # backward) folds into C on the x280. bin/raster are single-tile until the multi-tile rasterizer.
+        ms = lambda a, b: round((b - a) * 1e3, 2)
+        self.step_log = [{"B": ms(_t0, _tB), "raster": ms(_tB, _tR), "loss": ms(_tR, _tL),
+                          "A": ms(_tL, _tA), "C": ms(_tA, _tC), "step": ms(_t0, _tC)}]
 
         img = np.asarray(rgb, np.float32).reshape(SIZE, SIZE, 3)
         # upsample the tile render to the gt resolution so the dashboard (r vs gt) shapes match
