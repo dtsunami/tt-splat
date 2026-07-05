@@ -105,9 +105,14 @@ class BareMetalResidentTrainer:
         self._coord = TensixLauncher.at(1, 2, ctx=self._ctx).coord
         self._x = L2cpu(ctx=self._ctx)
         try:
-            self._x.bringup(0)
-        except Exception:
-            pass                        # one-shot per tt-smi -r 0; already up is fine
+            self._x.bringup(0)          # one-shot per tt-smi -r 0
+        except Exception as e:
+            if "already released" not in str(e):   # benign: already up. Surface anything else with a hint.
+                raise RuntimeError(
+                    f"x280 bringup failed: {e}\n"
+                    "The bare-metal backend needs `pyluwen` in THIS python env (the ARC/AXI reset access) — "
+                    "`pip install pyluwen` if missing — plus a fresh `tt-smi -r 0`, and it must NOT share the "
+                    "chip with a concurrent ttnn/--device-resident run (exalens can't co-own the chip).") from e
 
         # build the Tensix kernels once (forward + backward share these)
         MM.build_for("fp32")

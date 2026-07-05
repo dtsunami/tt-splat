@@ -27,11 +27,22 @@ if USE_DEVICE_RESIDENT or USE_DEVICE_BAREMETAL:
 branch never creates a ttnn device — the trainer brings up its own Tensix + x280 substrate.
 
 ## Run
+Prereq: the python env running tt-splat must have **`pyluwen`** (the ARC/AXI reset access the x280
+bringup needs — ttexalens alone isn't enough). tt-metal's `python_env` ships without it:
 ```bash
-tt-smi -r 0                                   # clean baseline
-ttgs train --dataset <ds> --output <out> --device-baremetal
-#   or headless: TT_DEVICE_BAREMETAL=1 python server/train_tt.py --dataset ... --output ...
+uv pip install --python /home/starboy/tt-metal/python_env/bin/python3 pyluwen==0.8.5
 ```
+Then (Stage-0 scale — cap the seed to K≤16 on a 16×16 tile):
+```bash
+tt-smi -r 0                                   # clean baseline (x280 bringup is one-shot per reset)
+TT_MAX_POINTS=16 TT_SIZE=16 ttgs blackhole <ds> --device-baremetal --output <out>
+#   or headless: TT_MAX_POINTS=16 TT_SIZE=16 TT_DEVICE_BAREMETAL=1 \
+#                python server/train_tt.py --dataset <ds> --output <out> --steps 3
+```
+Do NOT run it alongside a ttnn / `--device-resident` job — exalens can't co-own the chip. On a real 3D
+scene it RUNS end-to-end (construct → step → checkpoint) but won't reconstruct meaningfully yet: the
+Stage-0 projection is orthographic-identity on `mean.xy` (the camera-projection gap, below). To see it
+actually train, use the 2D standalone: `~/bhtop/.venv/bin/python ~/bhtop/scratchpad/test_baremetal_trainer.py 30`.
 
 ## Meta-parameters: how they're plumbed and updated
 Per-param-group Adam LRs now live in **one config surface** read by both device paths:
