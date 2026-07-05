@@ -169,3 +169,7 @@ TT_TARGET_POINTS=50000 TT_MAX_POINTS=50000 TT_SIZE=1600 TT_DEVICE_RESIDENT=1 \
 full-grid 1600px — `docs/pathclear/power_ramp.py` is the harness); on-device densification toward millions;
 and an on-device sort for >1M Gaussians. The plans of record are `docs/SCALE_CAMPAIGN_PLAN.md` (full-res +
 millions) and `docs/PERF_LOCALITY_PLAN.md` (data-locality / owner-reduce).
+
+
+
+ TT_MAX_POINTS=50000 TT_SIZE=1600 TT_DEVICE_RESIDENT=1 ttgs blackhole work/nerf_data/stump --device-resident --output work/stump_test_v0

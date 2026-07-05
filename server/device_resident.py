@@ -274,6 +274,22 @@ class DeviceResidentTrainer:
             except Exception:
                 pass
         self.step_log.append(_log)
+
+        if os.environ.get("TT_STAR") == "1":               # multi-objective (star) point logging
+            if getattr(self, "star_logger", None) is None:
+                from objective import StarLogger
+                from kernel_registry import active_paths, get_active_tag, warn_inert
+                warn_inert()                               # honest notice if an int-matmul knob is set but inert
+                self.star_logger = StarLogger.from_env(kernel_path=active_paths(), tag=get_active_tag())
+            if self.star_logger is not None:
+                # real PSNR from this step's own render vs GT so the quality axis isn't dead (Gemini had 0.0);
+                # StarLogger.record() accumulates wall-time and samples power periodically so tt-smi never
+                # perturbs the step_ms it measures.
+                _r = np.clip(img.astype(np.float64), 0.0, 1.0); _g = np.clip(gt, 0.0, 1.0)
+                _mse = float(((_r - _g) ** 2).mean())
+                _q = 10.0 * np.log10(max(_g.max(), 1e-6) ** 2 / max(_mse, 1e-12))
+                self.star_logger.record(self.nstep, _log, self.N, psnr=_q)
+
         if self.debug:                                     # --debug numerical-stability triage: flag the FIRST
             p = self._p                                    # non-finite quantity in pipeline order so divergence is sourced
             pl, pb = self._finite({"mean": p["mean"], "scale": p["scale"], "op": p["op"]})

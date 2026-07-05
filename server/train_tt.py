@@ -565,14 +565,21 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
             if _sv > 0 and step % _sv == 0:                  # resumable checkpoint (--resume reloads splat.ply)
                 _ph = trainer.params_host()
                 if torch.isfinite(_ph["mean"]).all() and torch.isfinite(_ph["scale"]).all():
-                    _write_ply(ply, _ph)                     # NaN-guard: never clobber a good checkpoint with garbage
+                    _write_ply(ply, _ph)                     # latest pointer (for --resume); NaN-guard above
+                    _saved = ply.name
+                    if os.environ.get("TT_CKPT_UNIQUE", "1") == "1":   # keep every intermediate — {outdir}_{step}.ply
+                        _uniq = output_dir / f"{output_dir.name}_{step:06d}.ply"
+                        _write_ply(_uniq, _ph); _saved = _uniq.name
                     if dashboard is not None:
-                        dashboard.log_event("ckpt", f"checkpoint saved (N={trainer.N})", step)
+                        dashboard.log_event("ckpt", f"saved {_saved} (N={trainer.N})", step)
                 else:
                     print(f"  [ckpt @{step}] params non-finite — skipped (kept last good)", flush=True)
                     if dashboard is not None:
                         dashboard.log_event("ckpt", "checkpoint skipped — params non-finite", step)
-        _write_ply(ply, trainer.params_host())
+        _final = trainer.params_host()
+        _write_ply(ply, _final)                              # splat.ply = latest (export/--resume read this)
+        if os.environ.get("TT_CKPT_UNIQUE", "1") == "1":
+            _write_ply(output_dir / f"{output_dir.name}_final.ply", _final)   # distinguishable final (splat.ply gets overwritten)
         if getattr(trainer, "profiler", None) is not None:
             trainer.profiler.close()                 # teardown: shrink the profiler CSV back to its header
         print(f"device RESIDENT train done — {trainer.report()}")

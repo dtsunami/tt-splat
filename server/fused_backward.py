@@ -20,6 +20,11 @@ import numpy as np
 import torch
 import ttnn
 
+try:                                                    # int-matmul backward gate (default sfpu if unavailable)
+    from kernel_registry import active as _kp_active
+except Exception:
+    def _kp_active(_site): return "sfpu"
+
 HOME = (1, 1)
 TS = 32
 FUSED_K = 16                          # fixed compile-time K (pad chunks with no-op dummies) -> 1 JIT compile
@@ -144,6 +149,104 @@ void kernel_main() {
 """
 
 
+# ============================================================================================
+# INT-MATMUL BACKWARD (gate TT_INTMM_BACKWARD via kernel_registry) — direction-B affine 3-limb int8
+# exponent on the IDLE MATRIX ENGINE feeds the S4 backward. READER_IM streams K exponent tiles into cb3;
+# COMPUTE_IM = COMPUTE_RF with ONE change: the exponent (d12) is LOADED from cb3 instead of built from the
+# conic (power=a·dx²+2b·dxdy+c·dy²); dx,dy still computed for the 7 grads; exp+grads+recurrence+matmul-reduce
+# unchanged. Validated on silicon: proto_intmm_backward_{fused,grid}.py (grads <2e-2, ==exact path).
+# ============================================================================================
+READER_IM = r"""
+#include "dataflow_api.h"
+void kernel_main() {
+    uint32_t sx=get_arg_val<uint32_t>(0), sy=get_arg_val<uint32_t>(1);
+    uint32_t px=get_arg_val<uint32_t>(2), py=get_arg_val<uint32_t>(3), dl=get_arg_val<uint32_t>(4);
+    uint32_t tf=get_arg_val<uint32_t>(5), sz=get_arg_val<uint32_t>(6), nb=get_arg_val<uint32_t>(7), K=get_arg_val<uint32_t>(8);
+    uint32_t ones=get_arg_val<uint32_t>(9), so=get_arg_val<uint32_t>(10), to=get_arg_val<uint32_t>(11), ex=get_arg_val<uint32_t>(12);
+    cb_reserve_back(0,1); noc_async_read(get_noc_addr(sx,sy,px), get_write_ptr(0), nb);
+    cb_reserve_back(1,1); noc_async_read(get_noc_addr(sx,sy,py), get_write_ptr(1), nb);
+    cb_reserve_back(2,1); noc_async_read(get_noc_addr(sx,sy,dl), get_write_ptr(2), nb);
+    cb_reserve_back(24,1); noc_async_read(get_noc_addr(sx,sy,sz), get_write_ptr(24), nb);
+    cb_reserve_back(25,1); noc_async_read(get_noc_addr(sx,sy,tf), get_write_ptr(25), nb);
+    cb_reserve_back(5,1);  noc_async_read(get_noc_addr(sx,sy,ones), get_write_ptr(5), nb);
+    noc_async_read_barrier();
+    cb_push_back(0,1); cb_push_back(1,1); cb_push_back(2,1); cb_push_back(24,1); cb_push_back(25,1); cb_push_back(5,1);
+    for (uint32_t g=0; g<K; g++) {
+        cb_reserve_back(3,1); noc_async_read(get_noc_addr(sx,sy,ex + g*nb), get_write_ptr(3), nb);
+        noc_async_read_barrier(); cb_push_back(3,1);
+    }
+    for (uint32_t g=1; g<K; g++) {
+        cb_wait_front(26,1); cb_wait_front(27,1);
+        cb_reserve_back(24,1); noc_async_read(get_noc_addr(sx,sy,get_read_ptr(26)), get_write_ptr(24), nb);
+        cb_reserve_back(25,1); noc_async_read(get_noc_addr(sx,sy,get_read_ptr(27)), get_write_ptr(25), nb);
+        noc_async_read_barrier();
+        cb_push_back(24,1); cb_push_back(25,1);
+        cb_pop_front(26,1); cb_pop_front(27,1);
+    }
+    cb_wait_front(26,1); cb_wait_front(27,1);
+    noc_async_write(get_read_ptr(26), get_noc_addr(sx,sy,so), nb);
+    noc_async_write(get_read_ptr(27), get_noc_addr(sx,sy,to), nb);
+    noc_async_write_barrier();
+    cb_pop_front(26,1); cb_pop_front(27,1);
+}
+"""
+
+# COMPUTE_IM derived from the proven COMPUTE_RF by swapping ONLY the power-from-conic block for a cb3 load.
+_POWER_RF = """        mul_binary_tile(0,0,12); mul_unary_tile(12,a);
+        mul_binary_tile(1,1,13); mul_unary_tile(13,c); add_binary_tile(12,13,12);
+        mul_binary_tile(0,1,13); mul_unary_tile(13,twob); add_binary_tile(12,13,12);
+        mul_unary_tile(12,NHALF); exp_tile(12);"""
+_EXP_IM = """        copy_tile_init(3); copy_tile(3,0,12);                         // d12 = exponent (int-matmul, already -½|v|²)
+        exp_tile(12);"""
+assert _POWER_RF in COMPUTE_RF, "COMPUTE_RF power block moved — update COMPUTE_IM derivation"
+COMPUTE_IM = (COMPUTE_RF
+              .replace("cb_wait_front(24,1); cb_wait_front(25,1);",
+                       "cb_wait_front(24,1); cb_wait_front(25,1); cb_wait_front(3,1);", 1)
+              .replace(_POWER_RF, _EXP_IM, 1)
+              .replace("cb_pop_front(24,1); cb_pop_front(25,1);",
+                       "cb_pop_front(3,1); cb_pop_front(24,1); cb_pop_front(25,1);", 1))
+
+
+def _affine_exp(dev, gxl, gyl, a, b, c, M, nl=3):
+    """Direction-B affine nl-limb int-matmul -> exponent [M,32,32] for M Gaussians (tile-LOCAL centers, so
+    dx matches the kernel's global-coord dx). v=A@B: A=[1,i] const; B=per-gaussian affine coeffs split into
+    nl int8 limbs (bf16-exact); (Σ 128^l·(A@limb_l))·s reconstructs v, exponent=-½|v|². fp32 matmul output."""
+    sa = a.clamp(min=1e-8).sqrt(); m12 = b / sa; m22 = (c - b * b / a).clamp(min=0).sqrt()
+    off1 = -(sa * gxl + m12 * gyl); off2 = -(m22 * gyl)
+    A = torch.zeros(TS, TS, dtype=torch.double); A[:, 0] = 1.0; A[:, 1] = torch.arange(TS).double()
+    j = torch.arange(TS).double()
+    B1 = torch.zeros(TS, TS * M, dtype=torch.double); B2 = torch.zeros(TS, TS * M, dtype=torch.double)
+    for g in range(M):
+        sl = slice(g * TS, (g + 1) * TS)
+        B1[0, sl] = sa[g] * j + off1[g]; B1[1, sl] = m12[g]
+        B2[0, sl] = off2[g]; B2[1, sl] = m22[g]
+
+    def limbs(B):
+        s = torch.zeros(M, dtype=torch.double); L = [torch.zeros(TS, TS * M, dtype=torch.double) for _ in range(nl)]
+        span = float(128 ** (nl - 1) * 127)
+        for g in range(M):
+            sl = slice(g * TS, (g + 1) * TS); blk = B[:, sl]
+            sg = blk.abs().max().clamp(min=1e-12) / span; s[g] = sg
+            q = torch.round(blk / sg); rem = q
+            for l in range(nl - 1, -1, -1):
+                base = 128 ** l; d = torch.round(rem / base) if l > 0 else rem; L[l][:, sl] = d; rem = rem - d * base
+        return L, s
+    L1, s1 = limbs(B1); L2, s2 = limbs(B2)
+    cfg = ttnn.init_device_compute_kernel_config(dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
+                                                 math_approx_mode=False, fp32_dest_acc_en=True)
+    def T(t, W): return ttnn.from_torch(t.reshape(1, 1, TS, W), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+    tA = T(A, TS)
+    mm = lambda y: ttnn.to_torch(ttnn.matmul(tA, y, compute_kernel_config=cfg, dtype=ttnn.float32)).reshape(TS, TS * M)
+    E1 = [mm(T(L1[l], TS * M)) for l in range(nl)]; E2 = [mm(T(L2[l], TS * M)) for l in range(nl)]
+    E = torch.empty(M, TS, TS, dtype=torch.double)
+    for g in range(M):
+        sl = slice(g * TS, (g + 1) * TS)
+        V1 = sum((128.0 ** l) * E1[l][:, sl].double() for l in range(nl)) * float(s1[g])
+        V2 = sum((128.0 ** l) * E2[l][:, sl].double() for l in range(nl)) * float(s2[g])
+        E[g] = -0.5 * (V1 * V1 + V2 * V2)
+    return E
+
+
 def _block(dev, grid, totH, totW, shard_h, data=None):
     sh = ttnn.ShardSpec(grid, [shard_h, TS], ttnn.ShardOrientation.ROW_MAJOR)
     mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, sh)
@@ -175,6 +278,9 @@ def fused_backward_grid(dev, cxv, cyv, av, bv, cv, opv, colv, tile_lists, ntx, n
         _S2 = _os.environ.get("FB_S2", "0") == "1" and not _S3 and not _S4   # Stage 2: in-kernel reduce
     else:                                          # explicit override ("s4"/"s3"/"s2"/"base"); training defaults "s3"
         _S4 = stage == "s4"; _S3 = stage == "s3"; _S2 = stage == "s2"
+    _IM = _kp_active("backward") == "intmm"        # TT_INTMM_BACKWARD: affine int-matmul exponent feeds S4
+    if _IM:                                         # int-matmul rides the S4 re-fused matmul reduce
+        _S4 = True; _S3 = False; _S2 = False
     _red = _S2 or _S3                              # S2/S3 need the SEPARATE fp32 reduce dispatch; S4 fuses it in
     _drain = _S3 or _S4                            # S3 and S4 accumulate on-device, drain once per pass
 
@@ -261,6 +367,30 @@ def fused_backward_grid(dev, cxv, cyv, av, bv, cv, opv, colv, tile_lists, ntx, n
             for j in range(grp):
                 c = g0 + j
                 _t = _now()
+                ext = None
+                if _IM:               # affine int-matmul exponent for THIS chunk (geometry=channel-invariant -> replicate over bands)
+                    M = GX * GY * FUSED_K
+                    gxa = np.zeros(M); gya = np.zeros(M); aa = np.ones(M); ba = np.zeros(M); ca = np.ones(M)
+                    for gx in range(GX):
+                        for gy in range(GY):
+                            _, padded = tile_chunk(gy * ntx + gx, c)
+                            ox, oy = gx * TS, gy * TS
+                            for si, i in enumerate(padded):
+                                if i is not None:
+                                    idx = (gy * GX + gx) * FUSED_K + si
+                                    gxa[idx] = cxv[i] - ox; gya[idx] = cyv[i] - oy
+                                    aa[idx] = av[i]; ba[idx] = bv[i]; ca[idx] = cv[i]
+                    E = _affine_exp(dev, torch.from_numpy(gxa), torch.from_numpy(gya),
+                                    torch.from_numpy(aa), torch.from_numpy(ba), torch.from_numpy(ca), M
+                                    ).reshape(GY, GX, FUSED_K, TS, TS)
+                    exp_host = torch.zeros(GYx * FUSED_K * TS, GX * TS)
+                    for bnd in range(NBND):
+                        for gy in range(GY):
+                            for gx in range(GX):
+                                lyv = bnd * GY + gy
+                                exp_host[lyv * FUSED_K * TS:(lyv + 1) * FUSED_K * TS, gx * TS:(gx + 1) * TS] = \
+                                    E[gy, gx].reshape(FUSED_K * TS, TS)
+                    ext = _block(dev, grid, GYx * FUSED_K * TS, GX * TS, FUSED_K * TS, exp_host)
                 Sout = _block(dev, grid, GYx * TS, Wp, TS)
                 Tout = _block(dev, grid, GYx * TS, Wp, TS)
                 _tac["alloc"] += _now() - _t; _t = _now()
@@ -280,7 +410,8 @@ def fused_backward_grid(dev, cxv, cyv, av, bv, cv, opv, colv, tile_lists, ntx, n
                             if _S4:                           # re-fused: ones at arg 9; writer -> out_acc scalars
                                 rt_r[gx][ly] = [sx, sy, PXt.buffer_address(), PYt.buffer_address(), dLt.buffer_address(),
                                                 Tt.buffer_address(), St.buffer_address(), NB, FUSED_K,
-                                                ones_t.buffer_address(), Sout.buffer_address(), Tout.buffer_address()]
+                                                ones_t.buffer_address(), Sout.buffer_address(), Tout.buffer_address()] \
+                                               + ([ext.buffer_address()] if _IM else [])   # exponent shard (arg 12)
                                 rt_w[gx][ly] = [sx, sy, NB, FUSED_K, out_acc.buffer_address(), toff]
                             else:
                                 rt_r[gx][ly] = [sx, sy, PXt.buffer_address(), PYt.buffer_address(), dLt.buffer_address(),
@@ -289,12 +420,13 @@ def fused_backward_grid(dev, cxv, cyv, av, bv, cv, opv, colv, tile_lists, ntx, n
                                 rt_w[gx][ly] = [sx, sy, FUSED_K, NB] + out_addrs
                 _tac["args"] += _now() - _t; _t = _now()
                 if _S4:                                       # ONE dispatch: SFPU arith + matmul reduce -> scalars
-                    prog = ttnn.ProgramDescriptor(kernels=[
-                        ks(READER_RF, rt_r, ttnn.ReaderConfigDescriptor()),
-                        ks(COMPUTE_RF, rt_c, ttnn.ComputeConfigDescriptor(), [FUSED_K]),
+                    prog = ttnn.ProgramDescriptor(kernels=[    # _IM: int-matmul exponent (cb3) instead of conic
+                        ks(READER_IM if _IM else READER_RF, rt_r, ttnn.ReaderConfigDescriptor()),
+                        ks(COMPUTE_IM if _IM else COMPUTE_RF, rt_c, ttnn.ComputeConfigDescriptor(), [FUSED_K]),
                         ks(WRITER_S4, rt_w, ttnn.WriterConfigDescriptor())],
                         semaphores=[], cbs=[cbf(i, 2) for i in (0, 1, 2, 5, 6, 24, 25, 26, 27)]
-                                           + [cbf(i, 2) for i in range(8, 15)] + [cbf(i, 3) for i in range(16, 23)])
+                                           + [cbf(i, 2) for i in range(8, 15)] + [cbf(i, 3) for i in range(16, 23)]
+                                           + ([cbf(3, FUSED_K)] if _IM else []))
                     _tac["prog"] += _now() - _t; _t = _now()
                     ttnn.generic_op([PXt, out_acc], prog)
                 else:
