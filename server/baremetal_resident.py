@@ -90,8 +90,10 @@ class BareMetalResidentTrainer:
         self.N = int(P["mean"].shape[0])
         if self.N > 16:
             raise NotImplementedError(
-                f"BareMetalResidentTrainer (Stage 0) supports K<=16 Gaussians; got N={self.N}. "
-                "Multi-tile binning (x280 counting-sort) is the staged follow-on — see the module docstring.")
+                f"BareMetalResidentTrainer is Stage 0: K<=16 Gaussians, one {SIZE}x{SIZE} tile; got N={self.N}. "
+                f"Cap the seed with TT_MAX_POINTS=16 (and TT_SIZE={SIZE}) to try the seam; multi-tile binning "
+                "(x280 counting-sort), on-device camera projection + SH are the staged follow-ons "
+                "(see tt-splat/docs/BAREMETAL_BACKEND.md).")
 
         # --- bring up the bare-metal substrate (exalens + x280 + Tensix); ignores the ttnn `dev` ---
         from ttexalens import init_ttexalens
