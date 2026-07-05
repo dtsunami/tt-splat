@@ -352,6 +352,9 @@ def blackhole(
     device_resident: bool = typer.Option(False, "--device-resident",
                                          help="FULL device-resident loop: B/raster/A/D/C + Adam on the Blackhole, "
                                               "params resident; streams per-stage telemetry to /training"),
+    device_baremetal: bool = typer.Option(False, "--device-baremetal",
+                                          help="Bare-metal het backend: Tensix fwd+bwd + x280 Adam over tt-exalens, "
+                                               "NO ttnn/tt-metal (Stage 0: K<=16, 16x16 tile)"),
     profile: bool = typer.Option(False, "--profile",
                                  help="Stream live per-step device compute-utilization into the stage telemetry "
                                       "(enables the tt-metal device profiler; implies --device-resident)"),
@@ -392,6 +395,8 @@ def blackhole(
         env["TT_DEVICE_TRAIN"] = "1"         # train_tt runs fwd+bwd gradients on-device (small scale)
     if device_resident:
         env["TT_DEVICE_RESIDENT"] = "1"      # full device-resident loop + per-stage telemetry
+    if device_baremetal:
+        env["TT_DEVICE_BAREMETAL"] = "1"     # bare-metal het backend (exalens + x280, no ttnn/tt-metal)
     if debug:
         env["TT_DEBUG"] = "1"                # per-step finite-stats telemetry (numerical-stability triage)
     if profile:

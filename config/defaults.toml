@@ -38,6 +38,14 @@ sh_degree = 3
 resolution = -1
 # SSIM loss weight (λ in the 3DGS paper).
 lambda_dssim = 0.2
+# Per-param-group Adam learning rates. Single config surface read by BOTH device paths (ttnn DeviceAdam
+# and the bare-metal x280 opt_step, via the lr dict in train_tt.run()). SH carries colour (no separate
+# colour group); opacity uses the higher rate.
+lr_mean = 0.01
+lr_scale = 0.01
+lr_quat = 0.01
+lr_op = 0.02
+lr_sh = 0.01
 # Log loss every N iterations.
 log_every = 500
 # Save a checkpoint every N iterations (0 = only at end).

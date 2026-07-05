@@ -31,6 +31,7 @@ HOST_SIZE = int(os.environ.get("TT_SIZE", "96"))
 USE_DEVICE_RENDER = int(os.environ.get("TT_DEVICE_RENDER", "0"))  # render dashboard frame ON the Blackhole (M14)
 USE_DEVICE_TRAIN = int(os.environ.get("TT_DEVICE_TRAIN", "0"))    # fwd+bwd GRADIENTS on the Blackhole (Phase 2a)
 USE_DEVICE_RESIDENT = int(os.environ.get("TT_DEVICE_RESIDENT", "0"))  # FULL device-resident loop (B/raster/A/D/C + Adam on-device)
+USE_DEVICE_BAREMETAL = int(os.environ.get("TT_DEVICE_BAREMETAL", "0"))  # bare-metal het backend (exalens+x280, NO ttnn/tt-metal)
 _render_device = None                                             # lazy: imports ttnn only when enabled
 _render_train = None
 
@@ -356,7 +357,9 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
 
     P = init_from_points(xyz, rgb, sh_degree=int(getattr(cfg, "sh_degree", 3)))
     for k in tensors(P): P[k].requires_grad_()
-    lr = {"mean": .01, "scale": .01, "quat": .01, "op": .02, "sh": .01}
+    lr = {"mean": float(getattr(cfg, "lr_mean", .01)), "scale": float(getattr(cfg, "lr_scale", .01)),
+          "quat": float(getattr(cfg, "lr_quat", .01)), "op": float(getattr(cfg, "lr_op", .02)),
+          "sh": float(getattr(cfg, "lr_sh", .01))}   # per-param-group LRs (config surface; both device paths read this)
     _seed_cfg_from_env(cfg)      # env (TT_*) seeds the live cfg; the dashboard can retune from here
     global SH_WARMUP, AA_ON, SCENE_SCALE_LR, DENSIFY_ON  # #2/#3/#4/#5 are cfg-driven now; override the import-time
     SH_WARMUP = int(getattr(cfg, "sh_warmup", SH_WARMUP) or 0)         # globals from this run's cfg so every
@@ -397,16 +400,30 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
         except Exception as e:
             print(f"  [resume] failed to load {ply} ({type(e).__name__}: {e}); fresh SfM init", flush=True)
 
-    if USE_DEVICE_RESIDENT:    # full device-resident loop: B/raster/A/D/C + Adam on the Blackhole, per-stage telemetry
-        from render_device import _device
-        from device_resident import DeviceResidentTrainer
-        dev = _device()
-        trainer = DeviceResidentTrainer(dev, P, lr=lr, deg=int(getattr(cfg, "sh_degree", 3)),
-                                        lambda_dssim=float(getattr(cfg, "lambda_dssim", 0.2) or 0.0),
-                                        sh_interval=SH_WARMUP, aa=bool(AA_ON))
-        ngauss = P["mean"].shape[0]
-        print(f"device RESIDENT train: ON — B/raster/A/D/C + Adam on the Blackhole, params resident "
-              f"({ngauss} Gaussians @ {HOST_SIZE}px); per-stage timings stream to the dashboard")
+    if USE_DEVICE_RESIDENT or USE_DEVICE_BAREMETAL:  # full device-resident loop (same trainer contract)
+        if USE_DEVICE_BAREMETAL:
+            # bare-metal het backend: Tensix fwd+bwd + x280 Adam over tt-exalens, NO ttnn/tt-metal.
+            # It owns the chip via exalens (which cannot co-exist with eager ttnn), so we do NOT create
+            # a ttnn `_device()` here — the trainer brings up its own substrate. Same host-loop contract
+            # as DeviceResidentTrainer, so the loop below (line ~440) drives it unchanged.
+            from baremetal_resident import BareMetalResidentTrainer
+            dev = None
+            trainer = BareMetalResidentTrainer(dev, P, lr=lr, deg=int(getattr(cfg, "sh_degree", 3)),
+                                               lambda_dssim=float(getattr(cfg, "lambda_dssim", 0.2) or 0.0),
+                                               sh_interval=SH_WARMUP, aa=bool(AA_ON))
+            ngauss = P["mean"].shape[0]
+            print(f"device BARE-METAL train: ON — Tensix fwd+bwd + x280 whiten-bwd/Adam over exalens, "
+                  f"NO ttnn/tt-metal ({ngauss} Gaussians; Stage 0: K<=16, 16x16 tile). Params resident on the x280.")
+        else:
+            from render_device import _device
+            from device_resident import DeviceResidentTrainer
+            dev = _device()
+            trainer = DeviceResidentTrainer(dev, P, lr=lr, deg=int(getattr(cfg, "sh_degree", 3)),
+                                            lambda_dssim=float(getattr(cfg, "lambda_dssim", 0.2) or 0.0),
+                                            sh_interval=SH_WARMUP, aa=bool(AA_ON))
+            ngauss = P["mean"].shape[0]
+            print(f"device RESIDENT train: ON — B/raster/A/D/C + Adam on the Blackhole, params resident "
+                  f"({ngauss} Gaussians @ {HOST_SIZE}px); per-stage timings stream to the dashboard")
         if dashboard is not None:                            # pose 3D view: push static base extrinsics+intrinsics once
             _cp = []
             for v in views:

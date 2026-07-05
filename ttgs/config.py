@@ -37,6 +37,13 @@ class TrainConfig:
     sh_degree: int = 3
     resolution: int = -1
     lambda_dssim: float = 0.2
+    # per-param-group Adam learning rates (single config surface for BOTH device paths — the ttnn
+    # DeviceAdam and the bare-metal x280 opt_step read these via the lr dict in train_tt.run()).
+    lr_mean: float = 0.01
+    lr_scale: float = 0.01
+    lr_quat: float = 0.01
+    lr_op: float = 0.02
+    lr_sh: float = 0.01
     log_every: int = 500
     save_every: int = 5_000
     densify_every: int = 100
