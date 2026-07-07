@@ -173,3 +173,6 @@ millions) and `docs/PERF_LOCALITY_PLAN.md` (data-locality / owner-reduce).
 
 
  TT_MAX_POINTS=50000 TT_SIZE=1600 TT_DEVICE_RESIDENT=1 ttgs blackhole work/nerf_data/stump --device-resident --output work/stump_test_v0
+
+TT_MAX_POINTS=16 TT_SIZE=16 TT_DEVICE_BAREMETAL=1 ttgs blackhole work/nerf_data/stump --device-baremetal --output work/stump_bm_v0
+ TT_MAX_POINTS=16 TT_SIZE=16 TT_DEVICE_BAREMETAL=1 ttgs blackhole work/nerf_data/stump --device-baremetal --output work/stump_bm_v0
