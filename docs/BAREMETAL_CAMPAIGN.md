@@ -5,6 +5,22 @@ in the compute) is proven end-to-end at modest scale; this is the plan to make i
 
 ---
 
+## STATUS — device-validated 2026-07-07 (this campaign session)
+
+| WS | State | Evidence / note |
+|---|---|---|
+| **W0** commit | ✅ DONE | both repos committed (bhtop `cmd10 + goldens`; tt-splat goldens import + this doc). scratchpad untracked. |
+| **W1** DMA readback | ✅ DONE + SILICON | version-matched **0.9.6 self-contained** tt_umd in the tt-metal env (`~/tt-umd/tt_umd-096-selfcontained.*.so`; orig backed up). `grid_engine` `ctx.use_4B_mode=False` (gated `TT_DMA_READBACK`). Measured p150a: `read_params(256×14)` **0.8 ms DMA vs 6.9 ms register = 8.4×, bit-exact**. |
+| **W2** stage telemetry | ✅ DONE + SILICON | `engine.last_timing {gt_up,proj,orch10,adam}` → `step_log` → dashboard `/state` `stage_timings` (verified live). |
+| **W3** scale-up | ✅ plumbing validated | real corgi 800pts@128px/300st (PSNR 15.6) & 1500pts@160px/700st, no crash/NaN, exports ply/splat/renders. **PSU→1200W retires the dI/dt reboot gate** — ramp freely. CAVEAT: ≤700-step runs are EARLY-training (sparse splat cloud, not a finished corgi — 3DGS needs thousands of steps); this validates the path scales+trains, not final quality. |
+| **W4** render profile | ✅ coarse | `orch10` (on-device bin+dispatch+render) = **66–77% of the step** (66 ms of 100 ms @1500/160). Finer intra-`orch10` split (produce_ops/produce_pix vs x280↔Tensix NoC vs Tensix compute) needs cycle-counter probes in het_x280.c's cmd10 loop + kernel T_END — NOT done. |
+| **W5** pose-opt | ✅ backend + SILICON | `grid_engine.read_screen()` reconstructs `(u,v,zc,du,dv,valid)` from GDDR (PUB + gacc0 + GACC_X harts), no kernel change; on silicon 256/256 valid, finite `du,dv`. e2e efficacy unproven (the ttnn pose-opt itself is murky — suspected FRONTEND, per Dan). |
+| **W5** densify | ⚠️ resize validated | in-place `resize`/`read_moments`/`set_moments` (N runtime on x280, no reboot); on silicon 256→274 grow + finite step. But sustained densify-every-100 on the corgi showed PSNR regression in the early regime — needs tuning/A-B (interval, grad threshold, momentum-reset-on-grow thrash). |
+| **W5** SH (view-dep) | ⛔ scoped | on-device x280-C port of ttnn `project_color`/`_backward` (ZERO Tensix-LLK change, compile-checkable), widen buffer to 11+3(deg+1)². L effort + a flat-RGB→raw-SH **convention change** that reworks the just-landed `_P_to_14`/`_14_to_P`/densify. Deferred (silicon-gated, would destabilize validated work). |
+| **W5** display render | ⛔ scoped | needs a persistent GDDR framebuffer (Tensix render-kernel change; render is currently consumed into grads). Highest risk, lowest value — host `_preview` already works and is now DMA-fast. Deferred. |
+
+---
+
 ## Where we are (PROVEN on silicon)
 
 - **Full bare-metal path is WIRED + TRAINING end-to-end:**
