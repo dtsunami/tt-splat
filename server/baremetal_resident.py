@@ -110,7 +110,10 @@ class BareMetalResidentTrainer:
         # per-Pixel MSE for the dashboard (engine returns SSE over occupied tiles)
         px = self._imgw * self._imgh * 3
         mse = float(loss) / max(px, 1)
-        self.step_log = [{"step": round(dt * 1e3, 2), "tiles": int(ntiles), "sse": float(loss)}]
+        # W2: fold the engine's per-stage wall (gt upload / x280 projection / on-device bin+dispatch+render
+        # / Adam) into step_log so the dashboard's stage-timing panel shows where the step time goes.
+        stages = {k: round(float(v) * 1e3, 2) for k, v in getattr(self._engine, "last_timing", {}).items()}
+        self.step_log = [{"step": round(dt * 1e3, 2), "tiles": int(ntiles), "sse": float(loss), **stages}]
         img = self._preview(cam)                                 # [imgh,imgw,3]
         gh, gw = self._gt_hw(gt)                                 # resize preview to the gt shape (dashboard r vs g)
         if img.shape[:2] != (gh, gw):
