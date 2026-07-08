@@ -23,13 +23,9 @@ import math
 
 import numpy as np
 
-# tt-splat depends on the bhtop bare-metal harness; make it importable.
-_BHTOP_SRC = os.environ.get("BHTOP_SRC", "/home/starboy/bhtop/src")
-if _BHTOP_SRC not in sys.path:
-    sys.path.insert(0, _BHTOP_SRC)
-_BHTOP_SCRATCH = "/home/starboy/bhtop/scratchpad"                 # gap1_proj_golden (host preview + bin)
-if _BHTOP_SCRATCH not in sys.path:
-    sys.path.insert(0, _BHTOP_SCRATCH)
+
+# bhtop is pip-installed (editable); goldens are now in bhtop.goldens.
+
 
 _fb = lambda x: struct.unpack("<I", struct.pack("<f", float(x)))[0]
 _bf = lambda u: struct.unpack("<f", struct.pack("<I", int(u) & 0xFFFFFFFF))[0]
@@ -145,7 +141,7 @@ class BareMetalResidentTrainer:
         """Host alpha-composite of the current params under `cam` for the dashboard Render panel (display
         only — NOT on the training path). Falls back to a blank frame on any error."""
         try:
-            import gap1_proj_golden as PG
+            from bhtop.goldens import gap1_proj_golden as PG
             p = self._engine.read_params()
             Rv = _np(cam[0]).reshape(3, 3); tv = _np(cam[1]).reshape(3)
             fx, fy, cx, cy = float(cam[2]), float(cam[3]), float(cam[4]), float(cam[5])
