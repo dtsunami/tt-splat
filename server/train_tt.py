@@ -526,6 +526,7 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
             if gmask is not None and np.asarray(gmask).shape[:2] == (H, W):
                 gm = np.asarray(gmask, np.float64); mask = gm if mask is None else mask * gm
             cam_use = pose.corrected_cam(vi, cam) if pose is not None else cam   # #1 apply trainable extrinsics
+            trainer.want_screen = pose is not None and step >= _pose_from   # bare-metal: read pose screen only when active
             loss, img = trainer.step(cam_use, gt, mask)   # all param math on device; (loss, np[H,W,3])
             if not math.isfinite(loss):                   # divergence guard
                 if getattr(trainer, "skip_on_nan", False):   # #3: skip the poisoned step, don't abort the run

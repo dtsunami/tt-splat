@@ -60,7 +60,8 @@ class BareMetalResidentTrainer:
         self.skip_on_nan = False
         self.skip_patience = 0
         self._skips = 0
-        self.last_screen = None                 # Stage 1: no on-device screen readback yet -> pose loop skips
+        self.last_screen = None                 # W5 pose-opt: engine.read_screen() fills this when want_screen
+        self.want_screen = os.environ.get("TT_POSE_OPT", "0") == "1"   # train_tt drives this = (pose is not None)
         self.step_log = [{"total_ms": 0.0}]
         self.profiler = None
         self.adam = _BareMetalAdam(lr or {"mean": 1e-3, "scale": 5e-3, "quat": 1e-3, "op": 5e-2, "sh": 2.5e-3})
@@ -107,6 +108,11 @@ class BareMetalResidentTrainer:
         self.adam.t += 1
         loss, ntiles = self._engine.step(cam16, tgt, lr14, self.adam.t)
         dt = _c() - t0
+        if self.want_screen:                                     # W5 pose-opt: reconstruct last_screen from GDDR
+            try:
+                self.last_screen = self._engine.read_screen()
+            except Exception:
+                self.last_screen = None
         # per-Pixel MSE for the dashboard (engine returns SSE over occupied tiles)
         px = self._imgw * self._imgh * 3
         mse = float(loss) / max(px, 1)
