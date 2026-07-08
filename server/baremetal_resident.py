@@ -76,11 +76,11 @@ class BareMetalResidentTrainer:
 
     # ---- tt-splat P dict <-> het [N,14] (mean, scale_log, quat wxyz, opacity[0,1], color[0,1]) --------
     def _P_to_14(self, P):
-        mean = _np(P["mean"]).reshape(self.N, 3)
-        scale = _np(P["scale"]).reshape(self.N, 3)
-        quat = _np(P["quat"]).reshape(self.N, 4)
+        mean = _np(P["mean"]).reshape(-1, 3); n = mean.shape[0]      # infer N (survives densify-resize)
+        scale = _np(P["scale"]).reshape(n, 3)
+        quat = _np(P["quat"]).reshape(n, 4)
         op = _np(P["op"]).reshape(-1)
-        sh = _np(P["sh"]).reshape(self.N, -1, 3)
+        sh = _np(P["sh"]).reshape(n, -1, 3)
         opacity = 1.0 / (1.0 + np.exp(-op))                          # sigmoid(logit) -> [0,1]
         color = np.clip(sh[:, 0], 0.0, 1.0)                          # DC band -> flat RGB
         return np.concatenate([mean, scale, quat, opacity[:, None], color], 1).astype(np.float64)
@@ -195,16 +195,84 @@ class BareMetalResidentTrainer:
             pass
         return out
 
-    # ---- structural edits (Stage 1: fixed N; grid handles N>16, densify-resize is the next gap) --------
-    def densify(self, *a, **k):
-        return {"clone": 0, "split": 0, "prune": 0, "n_before": self.N, "n_after": self.N,
-                "reason": "bare-metal grid Stage 1: fixed N (momentum-preserving resize is the staged follow-on)"}
+    # ---- structural edits (W5 densify-resize: N is runtime on the x280 → in-place resize, no reboot) ------
+    def _14_to_P(self, p14):
+        import torch
+        p = np.asarray(p14, np.float64)
+        opq = np.clip(p[:, 10], 1e-4, 1 - 1e-4)                      # [0,1] -> logit (densify works in logit space)
+        out = {"mean": p[:, 0:3], "scale": p[:, 3:6], "quat": p[:, 6:10],
+               "op": np.log(opq / (1 - opq)), "sh": np.ascontiguousarray(p[:, 11:14])[:, None, :]}
+        P = {k: torch.from_numpy(np.ascontiguousarray(v)).double() for k, v in out.items()}
+        P["deg"] = self.deg
+        return P
 
-    def prune(self, *a, **k): return self.N
-    def cull(self, *a, **k): return self.N
-    def spawn(self, *a, **k): return self.N
-    def reset_opacities(self, *a, **k): pass
-    def clamp_scale(self, *a, **k): pass
+    def _resize_keep(self, keep):
+        """Momentum-PRESERVING keep-mask resize (prune/cull): slice params + Adam m/v by `keep`, re-lay device."""
+        keep = np.asarray(keep, bool)
+        if keep.all():
+            return self.N
+        p14 = self._engine.read_params(); m14, v14 = self._engine.read_moments()
+        if int(keep.sum()) < 1:                                     # never nuke the whole model
+            keep = np.zeros_like(keep); keep[int(np.argmax(p14[:, 10]))] = True
+        self._engine.resize(p14[keep])
+        self._engine.set_moments(m14[keep], v14[keep])
+        self.N = self._engine.N
+        return self.N
+
+    def densify(self, grad_threshold=0.0, n_max=200_000, **k):
+        from densify import densify_3d
+        import torch
+        p14 = self._engine.read_params(); m14, _v = self._engine.read_moments()
+        gpos = torch.from_numpy(np.linalg.norm(m14[:, 0:3], axis=1)).double()    # Adam 1st-moment of dL/dmean
+        cap = min(int(n_max), self._engine.cap())
+        newP, stats = densify_3d(self._14_to_P(p14), gpos, grad_threshold=grad_threshold, n_max=cap,
+                                 guard=bool(int(os.environ.get("TT_DENSIFY_GUARD", "1"))))
+        stats["n_before"] = self.N
+        changed = (stats["clone"] + stats["split"] + stats["prune"]) > 0
+        if stats.get("diverged") or not changed:
+            stats["n_after"] = self.N
+            if stats.get("diverged"):
+                stats["reason"] = "non-finite params — densify skipped (model + Adam kept)"
+            return stats
+        self._engine.resize(self._P_to_14(newP))                    # momentum reset on grow, adam.t kept (ttnn parity)
+        self.N = self._engine.N
+        stats["n_after"] = self.N
+        return stats
+
+    def prune(self, threshold=0.005, **k):
+        return self._resize_keep(self._engine.read_params()[:, 10] > float(threshold))   # sigmoid(op) > thr
+
+    def cull(self, keep_mask, **k):
+        return self._resize_keep(keep_mask)
+
+    def spawn(self, means, colors, **k):
+        means = np.asarray(means, np.float64).reshape(-1, 3)
+        colors = np.clip(np.asarray(colors, np.float64).reshape(-1, 3), 0.0, 1.0)
+        if means.shape[0] == 0:
+            return self.N
+        p14 = self._engine.read_params(); m14, v14 = self._engine.read_moments()
+        scl = float(np.log(np.exp(p14[:, 3:6]).mean())) - math.log(1.6)   # detail-sized isotropic
+        new = np.zeros((means.shape[0], 14)); new[:, 0:3] = means; new[:, 3:6] = scl
+        new[:, 6] = 1.0; new[:, 10] = 0.12; new[:, 11:14] = colors        # identity quat, modest opacity, flat RGB
+        newP14 = np.concatenate([p14, new], 0)[: self._engine.cap()]
+        self._engine.resize(newP14)                                       # existing momentum preserved below, new=0
+        z = np.zeros((newP14.shape[0] - p14.shape[0], 14))
+        self._engine.set_moments(np.concatenate([m14, z], 0)[: newP14.shape[0]],
+                                 np.concatenate([v14, z], 0)[: newP14.shape[0]])
+        self.N = self._engine.N
+        return self.N
+
+    def reset_opacities(self, prob=0.01, **k):
+        p14 = self._engine.read_params(); m14, v14 = self._engine.read_moments()
+        p14[:, 10] = np.minimum(p14[:, 10], float(prob))                  # cap opacity low (floater-cull safeguard)
+        self._engine.set_params(p14)
+        m14[:, 10] = 0.0; v14[:, 10] = 0.0                               # reset only the opacity moment
+        self._engine.set_moments(m14, v14)
+
+    def clamp_scale(self, max_log_scale=2.5, **k):
+        p14 = self._engine.read_params()
+        p14[:, 3:6] = np.minimum(p14[:, 3:6], float(max_log_scale))
+        self._engine.set_params(p14)
 
     def set_lr(self, factor=1.0):
         for k in self.adam.lr:
