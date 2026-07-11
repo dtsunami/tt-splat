@@ -29,6 +29,33 @@ import numpy as np
 
 _fb = lambda x: struct.unpack("<I", struct.pack("<f", float(x)))[0]
 _bf = lambda u: struct.unpack("<f", struct.pack("<I", int(u) & 0xFFFFFFFF))[0]
+
+
+def map_stage_timings(last_timing, step_ms):
+    """Map the bhtop het engine's native per-stage wall (seconds) onto the dashboard's canonical stage schema
+    (device_resident.py / training.html updateStages): B/bin/raster/loss/A/D/C/step, in ms. Without this every
+    named bar reads 0.0 because the engine emits gt_up/proj/orch10/o_bin/o_prod/o_rend/o_cons/adam instead.
+
+    The baremetal pipeline FUSES differently than ttnn, so the mapping is approximate-but-honest:
+      B      = proj                     (x280 cmd2: project + whiten, fwd)
+      bin    = o_bin | pub_bin          (tile bin/sort — device cmd10, or host-bin fallback)
+      raster = o_prod + o_rend | orch10 | batch  (produce operands + Tensix render; the resident kernel does
+               raster FWD+BWD together, so raster's backward half can't be split out)
+      A      = o_cons                   (x280 consume: grad detilize + scatter-add + dLdcolor MAC)
+      D      = 0                        (project-bwd is FUSED into Adam on the x280 -> its time lives in C)
+      C      = adam                     (x280 cmd1: merge gacc + project-bwd + Adam)
+      loss   = step - sum(device stages)  (host glue: gt upload + host preview render — fills the bar to `step`)
+    """
+    _ms = lambda k: round(float(last_timing.get(k, 0.0)) * 1e3, 2)
+    osplit = _ms("o_bin") + _ms("o_prod") + _ms("o_rend") + _ms("o_cons")
+    if osplit > 0:                                   # cmd10 device telemetry (TT_ONDEV_ORCH): real bin/prod/cons split
+        bin_ms, raster_ms, a_ms = _ms("o_bin"), _ms("o_prod") + _ms("o_rend"), _ms("o_cons")
+    else:                                            # fallback: orch10 (device) or batch (host-bin) unsplit -> raster
+        bin_ms, raster_ms, a_ms = _ms("pub_bin"), _ms("orch10") + _ms("batch"), 0.0
+    B_ms, C_ms = _ms("proj"), _ms("adam")
+    host = max(0.0, round(step_ms - (B_ms + bin_ms + raster_ms + a_ms + C_ms), 2))
+    return {"B": B_ms, "bin": bin_ms, "raster": raster_ms, "loss": host,
+            "A": a_ms, "D": 0.0, "C": C_ms, "step": round(float(step_ms), 2)}
 def _np(t):
     if hasattr(t, "detach"):
         t = t.detach().cpu().numpy()
@@ -62,6 +89,14 @@ class BareMetalResidentTrainer:
         self._skips = 0
         self.last_screen = None                 # W5 pose-opt: engine.read_screen() fills this when want_screen
         self.want_screen = os.environ.get("TT_POSE_OPT", "0") == "1"   # train_tt drives this = (pose is not None)
+        self.want_preview = True                # train_tt sets per step; False => skip the host preview render
+        self._last_img = None                   # last computed preview (returned on non-refresh steps)
+        self.view_idx = None                    # train_tt sets per step; enables resident-view gt upload (upload once)
+        self._uploaded_views = set()            # which view indices are already resident in the GDDR bank
+        # RESIDENT VIEWS default OFF: the GDDR bank layout can't hold V full-res images (TGT_BANK 0x66M sits only
+        # 32 MB below the DESC/GCOMPACT banks, but a 1600px view is ~20 MB — a few views clobber them). Needs a
+        # layout redesign + silicon A/B before it's safe. Until then, per-step gt upload (validated) is the default.
+        self.resident_views = os.environ.get("TT_BM_RESIDENT_VIEWS", "0") == "1"
         self.step_log = [{"total_ms": 0.0}]
         self.profiler = None
         self.adam = _BareMetalAdam(lr or {"mean": 1e-3, "scale": 5e-3, "quat": 1e-3, "op": 5e-2, "sh": 2.5e-3})
@@ -88,6 +123,26 @@ class BareMetalResidentTrainer:
     def _ensure(self, gt):
         if self._engine is not None:
             return
+        # Distribute produce + consume onto the worker grid by DEFAULT under --device-baremetal (both validated
+        # bit-close on silicon and a big win: consume ~5088->144ms, step ~11.7->5.2s on the real scene). setdefault
+        # => an explicit TT_BM_WPRODUCE/TT_BM_WCONSUME=0 still overrides. wcons builds on wprod (conductor gets K
+        # from the produce descriptor), so keep them coupled: if produce is off, turn consume off too.
+        os.environ.setdefault("TT_BM_WPRODUCE", "1")
+        os.environ.setdefault("TT_BM_WCONSUME", "1")
+        if os.environ.get("TT_BM_WPRODUCE") != "1":
+            os.environ["TT_BM_WCONSUME"] = "0"
+        # OVERCLOCK, default ON (Dan: "leave it on"). NOTE the A/B (1750 vs 2400, 2026-07-08): the x280 stages
+        # (bin/proj/adam) are GDDR-memory-LATENCY-bound, so 2400 vs 1750 is only ~1.5% on training today — but left
+        # on (headroom for when the memory-latency stages get the cached-alias/locality fix, then core clock matters).
+        # The REAL render lever is AICLK: opt in with TT_BM_PERF_BUSY=1 -> GO_BUSY 800->1350 (1.69x on render-wait,
+        # the biggest stage). grid_engine._apply_oc runs when any of TT_BM_PERF_BUSY/TT_BM_X280_MHZ/TT_BM_VCORE_MV set.
+        os.environ.setdefault("TT_BM_X280_MHZ", "2400")
+        os.environ.setdefault("TT_BM_VCORE_MV", "900")
+        # NoC-pacing: drain each hart's GDDR store buffer every N Gaussians so the 4 harts can't flood+wedge the
+        # shared L2CPU tile NIU (the reproducible cmd2/proj NoC hang). pace=1 eliminates it at FULL NH=4 speed
+        # (proj/adam unchanged — the drain overlaps the already NoC-bound loop). 0 => off (reproduces the wedge).
+        os.environ.setdefault("TT_BM_NOCPACE", "1")
+        os.environ.setdefault("TT_BM_PERF_BUSY", "1")   # AICLK OC: GO_BUSY -> aiclk 800->1350 (render ~870->~500ms, 1.69x). 0=off
         from bhtop.het.grid_engine import HetGridEngine
         h, w = self._gt_hw(gt)
         self._imgh = max(16, int(round(h / 16.0)) * 16)          # nearest 16 (don't crop the scene)
@@ -95,7 +150,8 @@ class BareMetalResidentTrainer:
         self._engine = HetGridEngine(self.N, self._imgw, self._imgh, W=self._W, NH=self._NH)
         self._engine.set_params(self._P14)
         print(f"[bare-metal grid] engine up: {self.N} Gaussians, {self._imgw}x{self._imgh} "
-              f"({self._engine.ntx}x{self._engine.nty} tiles), {self._engine.W} workers, NH={self._NH}")
+              f"({self._engine.ntx}x{self._engine.nty} tiles), {self._engine.W} workers, NH={self._NH}, "
+              f"nocpace={getattr(self._engine, 'nocpace', '?')}, autorecover={os.environ.get('TT_BM_AUTORECOVER','1')}")
 
     # ---- the training step ----------------------------------------------------------------------------
     def step(self, cam, gt, mask=None):
@@ -103,29 +159,63 @@ class BareMetalResidentTrainer:
         _c = time.perf_counter
         t0 = _c()
         cam16 = self._cam16(cam)
-        tgt = self._resample_gt(gt, self._imgw, self._imgh)
         lr14 = [float(self.adam.lr.get(self._SLOT_LR[j], 0.0)) for j in range(14)]
         self.adam.t += 1
-        loss, ntiles = self._engine.step(cam16, tgt, lr14, self.adam.t)
+        _fs = int(os.environ.get("TT_BM_FAULT_STEP", "0"))       # auto-recover self-test: raise a wedge-like error once
+        if _fs and self.adam.t == _fs:
+            os.environ["TT_BM_FAULT_STEP"] = "0"                 # one-shot -> the run continues after recovery fires
+            from ttexalens.exceptions import TimeoutDeviceRegisterError as _TDRE
+            class _FC: x, y, core_type = 0, 0, "L2CPU"           # coord-like so the exception's __str__ works
+            raise _TDRE(0, _FC(), 0x30004010, 4, True, 0.05)     # REAL wedge type (BaseException) — exercises the actual catch path
+        # RESIDENT VIEWS: with a stable per-view index (train_tt sets self.view_idx), upload each gt ONCE to the
+        # engine's resident bank; thereafter step(view_idx=v) points IMG_BASE at it (1-word write) — no per-step
+        # gt resample or upload (the ~1.9s host bar). First sight of a view still resamples+uploads.
+        t_resample = 0.0
+        vi = self.view_idx if self.resident_views else None   # gated OFF by default -> per-step gt upload (validated)
+        if vi is not None and vi in self._uploaded_views:
+            loss, ntiles = self._engine.step(cam16, None, lr14, self.adam.t, view_idx=vi)   # resident: tgt ignored
+        else:
+            _tr = _c(); tgt = self._resample_gt(gt, self._imgw, self._imgh); t_resample = _c() - _tr
+            if vi is not None:
+                self._engine.set_view(vi, tgt.reshape(self._imgh, self._imgw, 3))
+                self._uploaded_views.add(vi)
+            loss, ntiles = self._engine.step(cam16, tgt, lr14, self.adam.t, view_idx=vi)
         dt = _c() - t0
+        t_screen = 0.0
         if self.want_screen:                                     # W5 pose-opt: reconstruct last_screen from GDDR
-            try:
-                self.last_screen = self._engine.read_screen()
-            except Exception:
-                self.last_screen = None
+            _ts = _c()
+            try: self.last_screen = self._engine.read_screen()
+            except Exception: self.last_screen = None
+            t_screen = _c() - _ts
         # per-Pixel MSE for the dashboard (engine returns SSE over occupied tiles)
         px = self._imgw * self._imgh * 3
         mse = float(loss) / max(px, 1)
-        # W2: fold the engine's per-stage wall (gt upload / x280 projection / on-device bin+dispatch+render
-        # / Adam) into step_log so the dashboard's stage-timing panel shows where the step time goes.
-        stages = {k: round(float(v) * 1e3, 2) for k, v in getattr(self._engine, "last_timing", {}).items()}
-        self.step_log = [{"step": round(dt * 1e3, 2), "tiles": int(ntiles), "sse": float(loss), **stages}]
-        img = self._preview(cam)                                 # [imgh,imgw,3]
-        gh, gw = self._gt_hw(gt)                                 # resize preview to the gt shape (dashboard r vs g)
-        if img.shape[:2] != (gh, gw):
-            ys = (np.arange(gh) * img.shape[0] / gh).astype(int)
-            xs = (np.arange(gw) * img.shape[1] / gw).astype(int)
-            img = img[np.ix_(ys, xs)]
+        # W2: fold the engine's per-stage wall into step_log using the dashboard's canonical stage schema
+        # (else every named bar reads 0.0 — the engine's native keys don't match training.html).
+        stage = map_stage_timings(getattr(self._engine, "last_timing", {}), round(dt * 1e3, 2))
+        self.step_log = [{**stage, "tiles": int(ntiles), "sse": float(loss)}]
+        # The dashboard preview re-renders all N Gaussians on the HOST — skip it on non-refresh steps (train_tt
+        # sets want_preview only when it'll actually push an image); return the last one so the contract holds.
+        t_prev = 0.0
+        if not self.want_preview and self._last_img is not None:
+            img = self._last_img
+        else:
+            _tp = _c(); img = self._preview(cam)                 # [imgh,imgw,3]
+            gh, gw = self._gt_hw(gt)                             # resize preview to the gt shape (dashboard r vs g)
+            if img.shape[:2] != (gh, gw):
+                ys = (np.arange(gh) * img.shape[0] / gh).astype(int)
+                xs = (np.arange(gw) * img.shape[1] / gw).astype(int)
+                img = img[np.ix_(ys, xs)]
+            self._last_img = img; t_prev = _c() - _tp
+        # TRUE per-phase breakdown (TT_BM_PHASE=1) — unambiguous, so we stop guessing where the step goes. The
+        # dashboard "host" bar lumps the on-DEVICE bin (o_bin) with host glue; this splits every phase out.
+        if os.environ.get("TT_BM_PHASE") == "1":
+            lt = getattr(self._engine, "last_timing", {}); g = lambda k: float(lt.get(k, 0.0)) * 1e3
+            wall = (dt + t_screen + t_prev) * 1e3
+            print(f"[phase] wall {wall:6.0f}ms = resample {t_resample*1e3:5.0f} + gt_up {g('gt_up'):5.0f} + "
+                  f"proj {g('proj'):5.0f} + orch10 {g('orch10'):6.0f}[bin {g('o_bin'):5.0f} prod {g('o_prod'):5.0f} "
+                  f"rend {g('o_rend'):5.0f} cons {g('o_cons'):5.0f}] + adam {g('adam'):5.0f} + "
+                  f"screen {t_screen*1e3:4.0f} + preview {t_prev*1e3:5.0f}", flush=True)
         return mse, img
 
     def _cam16(self, cam):
@@ -179,6 +269,43 @@ class BareMetalResidentTrainer:
             return np.clip(C, 0.0, 1.0).astype(np.float32)
         except Exception:
             return np.zeros((self._imgh or 16, self._imgw or 16, 3), np.float32)
+
+    def snapshot_state(self):
+        """Host param snapshot for wedge auto-recovery — call ONLY when the card is healthy (reads GDDR).
+        Params only (Adam moments reset on recover; they re-warm in a few steps). None if no engine yet."""
+        if self._engine is None:
+            return None
+        return {"p14": np.ascontiguousarray(self._engine.read_params()), "t": int(self.adam.t), "N": int(self.N)}
+
+    def recover_from_wedge(self, snap, gt):
+        """Card wedged (catchable NoC hang, host alive). Reset it, rebuild the engine, re-upload the last healthy
+        host snapshot. Blocks ~1 min (tt-smi -r 0 + re-bringup). A wedged card can't be read, so we roll back to
+        `snap` (losing only the steps since it); snap=None falls back to the initial params. Returns the step to
+        resume from (snap's implied step is the caller's concern — params are what matter)."""
+        import subprocess, time as _t
+        if snap is not None:
+            self._P14 = np.ascontiguousarray(snap["p14"]); self.N = int(snap["N"]); self.adam.t = int(snap["t"])
+        last_err = None
+        for attempt in range(1, 5):                           # RETRY: a 2nd/3rd tt-smi -r 0 often revives a board the 1st doesn't
+            self._engine = None; self._uploaded_views = set() # drop the dead engine (+ its exalens/device handles)
+            print(f"[bare-metal auto-recover] NoC wedge — reset+rebuild attempt {attempt}/4 (tt-smi -r 0)", flush=True)
+            try:
+                subprocess.run(["tt-smi", "-r", "0"], timeout=180, capture_output=True)
+            except Exception as e:                            # noqa: BLE001
+                print(f"[bare-metal auto-recover] tt-smi -r 0 raised {type(e).__name__}: {e}", flush=True)
+            _t.sleep(6 + 3 * attempt)                         # increasing settle: 9,12,15,18s before re-opening
+            try:
+                self._ensure(gt)                              # rebuild HetGridEngine (fresh exalens ctx) + set_params
+                print(f"[bare-metal auto-recover] back up (attempt {attempt}): N={self.N}, adam.t={self.adam.t}", flush=True)
+                return True
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as e:                        # noqa: BLE001  rebuild failed (0xffffffff PCIe-hung) -> reset again
+                last_err = e
+                print(f"[bare-metal auto-recover] rebuild attempt {attempt} failed: {type(e).__name__}: "
+                      f"{str(e)[:90]} — resetting again", flush=True)
+        raise RuntimeError(f"[auto-recover] board hard-hung after 4 reset attempts (last {type(last_err).__name__}). "
+                           f"Power-cycle the card and re-run with --resume.")
 
     def params_host(self):
         p = self._engine.read_params() if self._engine is not None else self._P14

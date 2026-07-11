@@ -453,6 +453,25 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
         _lrm0 = trainer.adam.lr["mean"]                            # base mean LR for exp decay
         if dashboard is not None:
             dashboard.set_status("running", f"device-resident @ {HOST_SIZE}px")
+        # AUTO-RECOVER (bare-metal): the het NoC wedge is stochastic but catchable (host survives at PCIe Gen4).
+        # Snapshot params to host RAM every N steps; on a wedge, reset the card + rebuild the engine from the last
+        # snapshot and continue. Off with TT_BM_AUTORECOVER=0. A wedged card can't be read, so we roll back to the
+        # last snapshot (TT_BM_RECOVER_EVERY bounds the lost steps).
+        _autorecover = os.environ.get("TT_BM_AUTORECOVER", "1") == "1" and hasattr(trainer, "recover_from_wedge")
+        _recover_every = max(1, int(os.environ.get("TT_BM_RECOVER_EVERY", "50")))
+        _max_recoveries = int(os.environ.get("TT_BM_MAX_RECOVERIES", "40"))   # stop before endless resets grind the board hard-hung
+        _recover_count = 0
+        _wedge_snap = None
+        try:
+            from ttexalens.exceptions import TimeoutDeviceRegisterError as _TDRE
+        except Exception:                                          # noqa: BLE001
+            _TDRE = ()
+        def _is_wedge(e):                                    # the wedge surfaces as: raw TimeoutDeviceRegisterError (rd),
+            n = type(e).__name__                             # Hang(RuntimeError) wrapping UmdBaseException "DMA timeout" (wr),
+            try: s = str(e).lower()                          # or "0xffffffff / should be reset" — match SIGNATURES, not one class
+            except BaseException: s = ""
+            return (isinstance(e, _TDRE) or n in ("TimeoutDeviceRegisterError", "Hang", "UmdBaseException", "HardwareError")
+                    or any(k in s for k in ("timeout", "dma", "noc-wedge", "barrier aborted", "should be reset", "0xffffffff")))
         for step in range(1, total + 1):
             every = max(1, int(getattr(cfg, "dashboard_every", 25)))
             trainer.lambda_dssim = float(getattr(cfg, "lambda_dssim", 0.2) or 0.0)   # live D-SSIM weight
@@ -527,7 +546,25 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
                 gm = np.asarray(gmask, np.float64); mask = gm if mask is None else mask * gm
             cam_use = pose.corrected_cam(vi, cam) if pose is not None else cam   # #1 apply trainable extrinsics
             trainer.want_screen = pose is not None and step >= _pose_from   # bare-metal: read pose screen only when active
-            loss, img = trainer.step(cam_use, gt, mask)   # all param math on device; (loss, np[H,W,3])
+            trainer.view_idx = vi                                          # bare-metal: upload each gt ONCE (resident views)
+            trainer.want_preview = dashboard is not None and (step == 1 or step % every == 0)  # skip the host render off-refresh
+            try:
+                loss, img = trainer.step(cam_use, gt, mask)   # all param math on device; (loss, np[H,W,3])
+            except BaseException as _we:                      # het NoC wedge = ttexalens HardwareError -> BaseException, NOT Exception!
+                if not (_autorecover and _is_wedge(_we)):     # (_is_wedge gate re-raises non-wedges incl. KeyboardInterrupt/SystemExit)
+                    raise
+                _recover_count += 1
+                if _recover_count > _max_recoveries:          # board degrading (resets stop working) -> stop gracefully
+                    raise RuntimeError(f"[auto-recover] hit {_recover_count} recoveries (cap {_max_recoveries}) — "
+                                       f"power-cycle the card and re-run with --resume.") from _we
+                try: _wemsg = str(_we)[:80]
+                except BaseException: _wemsg = "(unprintable)"   # never let a weird exception's __str__ break recovery
+                print(f"  [auto-recover] wedge @step {step}: {type(_we).__name__}: {_wemsg} — rolling back to "
+                      f"snapshot + resetting card", flush=True)
+                if dashboard is not None:
+                    dashboard.log_event("recover", f"NoC wedge @{step}, resetting card", step)
+                trainer.recover_from_wedge(_wedge_snap, gt)
+                continue
             if not math.isfinite(loss):                   # divergence guard
                 if getattr(trainer, "skip_on_nan", False):   # #3: skip the poisoned step, don't abort the run
                     if trainer._skips >= trainer.skip_patience:
@@ -544,6 +581,10 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
                 if dashboard is not None:
                     dashboard.set_status("diverged", msg); dashboard.log_event("diverged", msg, step)
                 break
+            if _autorecover and step % _recover_every == 0:      # periodic host snapshot for wedge rollback
+                try: _wedge_snap = trainer.snapshot_state()
+                except (KeyboardInterrupt, SystemExit): raise
+                except BaseException: pass                        # best-effort; a wedge here (BaseException) is caught next step
             if pose is not None and step >= _pose_from and trainer.last_screen is not None:
                 pose.resident_grad(vi, trainer.last_screen, cam_use)   # analytic dL/dδ from device 2D grads
                 pose.step()

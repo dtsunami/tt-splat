@@ -125,7 +125,15 @@ void kernel_main() {
 # that capped Gaussian density collapses. WRITER_S4 writes each scalar -> out_acc at [g, j*4] (S3 layout).
 # ============================================================================================
 from pathlib import Path as _P2
-_rf = (_P2(__file__).resolve().parent.parent / "scratchpad" / "proto_refuse.py").read_text()
+_root2 = _P2(__file__).resolve().parent.parent
+_rf_cand = [_root2 / "src" / "prototypes" / "proto_refuse.py",   # post-reorg home
+            _root2 / "scratchpad" / "proto_refuse.py"]           # legacy location
+_rfp = next((p for p in _rf_cand if p.is_file()), None)
+if _rfp is None:
+    raise FileNotFoundError("proto_refuse.py (resident fused-backward kernel source) not found in "
+                            + " or ".join(str(p.parent) for p in _rf_cand) + " — moved during a reorg? "
+                            "Add its new location to _rf_cand in server/fused_backward.py.")
+_rf = _rfp.read_text()
 _rg = {}
 exec(compile(_rf, "proto_refuse", "exec"), _rg)
 READER_RF, COMPUTE_RF = _rg["READER"], _rg["COMPUTE"]    # grid-ready (per-core sx,sy); CB5=ones, CB6=colsums

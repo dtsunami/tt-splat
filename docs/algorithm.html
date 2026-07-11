@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tt-splat — how it trains on the Blackhole 🫧</title>
+<style>
+  :root { --bg:#0e1116; --panel:#161b22; --panel2:#11161d; --ink:#e6edf3; --dim:#9aa7b4; --line:#2a3340;
+          --host:#8a93a3; --x280:#4f8; --tensix:#3fd0ff; --accent:#4af;
+          --B:#4af; --bin:#7c9cff; --raster:#4f8; --loss:#ffd166; --A:#f84; --D:#a6f; --C:#0cf; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14.5px/1.55 -apple-system,Segoe UI,Roboto,sans-serif; }
+  header { padding:18px 22px 4px; } h1 { margin:0 0 4px; font-size:22px; }
+  .sub { color:var(--dim); max-width:1060px; } .sub b { color:var(--ink); }
+  code,.mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.92em; }
+  code { background:#0a0d12; padding:1px 6px; border-radius:5px; color:#cde8ff; }
+  a { color:#7cf; }
+  .wrap { padding:6px 22px 44px; max-width:1180px; }
+  .tabs { display:flex; gap:8px; margin:12px 0 6px; }
+  .tab { padding:8px 18px; border-radius:20px; border:1px solid var(--line); color:var(--dim);
+         cursor:pointer; font-size:14px; user-select:none; }
+  .tab.on { color:#fff; }
+  .tab.bm.on { border-color:var(--x280); background:#0f1c15; color:#8ff0b8; }
+  .tab.rs.on { border-color:var(--tensix); background:#0d1a24; color:#8fe4ff; }
+  .view { display:none; } .view.on { display:block; }
+  .lead { color:var(--dim); max-width:1060px; margin:10px 0 16px; } .lead b { color:var(--ink); }
+
+  .arch { display:grid; grid-template-columns:1fr 1fr 1fr; gap:12px; margin:6px 0 8px; }
+  @media(max-width:820px){ .arch{grid-template-columns:1fr;} }
+  .col { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px; position:relative; }
+  .col.host   { border-top:3px solid var(--host); }
+  .col.x280   { border-top:3px solid var(--x280); }
+  .col.tensix { border-top:3px solid var(--tensix); }
+  .col h3 { margin:0 0 3px; font-size:15px; display:flex; align-items:center; gap:8px; }
+  .col .hw { color:var(--dim); font-size:12px; margin-bottom:10px; }
+  .col ul { margin:6px 0 0; padding-left:18px; } .col li { margin:5px 0; font-size:13px; }
+  .col li b { color:var(--ink); }
+  .chip { display:inline-block; font-size:11px; border:1px solid var(--line); border-radius:9px; padding:1px 7px; color:var(--dim); }
+
+  .flow { background:var(--panel2); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin:14px 0; }
+  .flow h3 { margin:0 0 10px; font-size:15px; }
+  .step { display:grid; grid-template-columns:64px 150px 1fr; gap:12px; align-items:start; padding:8px 0; border-top:1px solid var(--line); }
+  .step:first-of-type { border-top:0; }
+  .cmd { font-family:ui-monospace,monospace; font-weight:700; font-size:13px; padding:3px 8px; border-radius:7px;
+         text-align:center; align-self:start; }
+  .cmd.c2{background:#10203a;color:#9cf} .cmd.c10{background:#0f1c15;color:#8ff0b8} .cmd.c1{background:#0d1a24;color:#8fe4ff}
+  .where { font-size:12px; color:var(--dim); } .where b{ color:var(--ink); }
+  .desc2 { font-size:13px; } .desc2 b{color:var(--ink);}
+
+  table { border-collapse:collapse; width:100%; margin:12px 0; font-size:13px; }
+  th,td { border:1px solid var(--line); padding:7px 10px; text-align:left; }
+  th { background:var(--panel); color:var(--dim); font-weight:600; }
+  td .sw { width:10px; height:10px; border-radius:3px; display:inline-block; margin-right:6px; vertical-align:middle; }
+  .hwtag { font-size:11px; border-radius:8px; padding:1px 7px; }
+  .hwx{background:#0f1c15;color:#8ff0b8} .hwt{background:#0d1a24;color:#8fe4ff} .hwh{background:#1a1d24;color:#aab3c2}
+
+  .callout { border:1px solid var(--line); border-left:4px solid var(--accent); background:var(--panel);
+             border-radius:9px; padding:11px 14px; margin:12px 0; font-size:13.5px; color:var(--dim); }
+  .callout b{color:var(--ink);}
+  .links { margin-top:16px; font-size:13px; }
+  .links a { margin-right:18px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>How tt-splat trains on the Blackhole <span style="font-weight:400">🫧</span></h1>
+  <p class="sub">Two device backends, two architectures. <b>Bare-metal</b> (<code>--device-baremetal</code>) drives
+  the x280 + Tensix as co-equal peers over exalens, no tt-metal. <b>Resident</b> (<code>--device-resident</code>)
+  runs the whole loop as ttnn ops on the Tensix mesh. Same 3D Gaussian-splatting math (see the
+  <a href="/docs/adam_cartoon.html" target="_blank">Adam cartoon</a>) — very different silicon.</p>
+</header>
+
+<div class="wrap">
+  <div class="tabs">
+    <div class="tab bm on" data-v="bm">⚙ bare-metal — x280 + Tensix</div>
+    <div class="tab rs"    data-v="rs">🔷 resident — ttnn mesh</div>
+  </div>
+
+  <!-- ================= BARE-METAL ================= -->
+  <div class="view bm on" id="v-bm">
+    <p class="lead">The <b>x280</b> (4 RISC-V harts on the L2CPU tile) is a <b>parameter server + orchestrator</b>:
+    params and Adam state live resident in its GDDR the whole run. The <b>Tensix worker grid</b> (the matrix +
+    SFPU engines) does the dense render. The <b>host</b> only rings doorbells and reads a scalar loss — no per-tile
+    data crosses it. Everything lives in one GDDR — see the <a href="/docs/dram_map.html" target="_blank">DRAM map</a>.</p>
+
+    <div class="arch">
+      <div class="col host">
+        <h3>🖥 Host <span class="chip">ttstar / exalens</span></h3>
+        <div class="hw">Python over tt-exalens — orchestration only</div>
+        <ul>
+          <li><b>3 doorbells / step</b> (project, orchestrate, Adam)</li>
+          <li>reads <b>1 scalar loss</b> back</li>
+          <li>uploads the target image (per step, or once with resident views)</li>
+          <li>NO per-tile / per-Gaussian data in the loop</li>
+        </ul>
+      </div>
+      <div class="col x280">
+        <h3>🟢 x280 hub <span class="chip">4 harts · L2CPU (8,3)</span></h3>
+        <div class="hw">rv64gc + RVV · params &amp; m/v RESIDENT in GDDR</div>
+        <ul>
+          <li><b>project + whiten</b> — 3D→2D conic, per-Gaussian scalar FP</li>
+          <li><b>bin / sort</b> — which Gaussians hit which 16×16 tile</li>
+          <li><b>dispatch</b> — loop occupied tiles in batches of W, wake workers</li>
+          <li><b>scatter-add + Adam</b> — merge grads, project-bwd, update</li>
+        </ul>
+      </div>
+      <div class="col tensix">
+        <h3>🔷 Tensix grid <span class="chip">W workers · right-NUMA</span></h3>
+        <div class="hw">per tile: BRISC conductor + 3 TRISC (matrix + SFPU)</div>
+        <ul>
+          <li><b>conductor (BRISC)</b> — tilize operands (wprod), drive render, detilize grads + integer dLdcolor MAC (wcons)</li>
+          <li><b>TRISC render</b> — the fused forward render <i>and</i> backward, one resident kernel</li>
+          <li>talks to the hub over the <b>NoC</b>; polls a flag, acks a tile</li>
+          <li>120-way parallel — the dense compute substrate</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="flow">
+      <h3>One training step = 3 doorbells</h3>
+      <div class="step"><div class="cmd c2">cmd2</div><div class="where"><b>x280</b> · 4 harts</div>
+        <div class="desc2"><b>Project + whiten</b> all N Gaussians → <code>coeff</code>/<code>depth</code>/<code>pub</code> in GDDR. Per-Gaussian scalar math, striped across the harts.</div></div>
+      <div class="step"><div class="cmd c10">cmd10</div><div class="where"><b>x280 leads</b> → <b>Tensix renders</b></div>
+        <div class="desc2"><b>Orchestrate.</b> The x280 bins tiles, then loops occupied tiles in batches of W: wakes the workers, each conductor <b>produces</b> its operand tiles locally, drives the TRISC <b>render (fwd+bwd)</b>, <b>consumes</b> the grads (detilize + integer dLdcolor MAC) and NoC-writes a <b>compact</b> per-Gaussian grad buffer; the x280 <b>scatter-adds</b> it. Host stays out of the loop.</div></div>
+      <div class="step"><div class="cmd c1">cmd1</div><div class="where"><b>x280</b> · 4 harts</div>
+        <div class="desc2"><b>Adam.</b> Merge per-hart grad accumulators → project-backward → Adam update of the resident params. Host reads the scalar loss.</div></div>
+    </div>
+
+    <div class="callout"><b>wprod / wcons</b> (default ON under <code>--device-baremetal</code>): move <b>produce</b> and
+    <b>consume</b> off the 4-hart hub onto the idle worker grid. This is what turned the hub-serialized step into a
+    grid-parallel one — consume dropped ~5088→144 ms and the step ~11.7→5.2 s. The barrier between hub and workers
+    is a heartbeat <b>watchdog</b> (a slow-but-alive worker never desyncs; a genuinely dead hart aborts cleanly).</div>
+
+    <table>
+      <tr><th>stage</th><th>hardware</th><th>what</th></tr>
+      <tr><td><span class="sw" style="background:var(--B)"></span>B · project fwd</td><td><span class="hwtag hwx">x280</span></td><td>3D→2D projection + covariance whitening</td></tr>
+      <tr><td><span class="sw" style="background:var(--raster)"></span>raster</td><td><span class="hwtag hwt">Tensix</span></td><td>produce operands + fused render (fwd <i>and</i> bwd)</td></tr>
+      <tr><td><span class="sw" style="background:var(--A)"></span>A · raster bwd</td><td><span class="hwtag hwx">x280</span></td><td>scatter-add the workers' compact grads</td></tr>
+      <tr><td><span class="sw" style="background:var(--D)"></span>D · project bwd</td><td><span class="hwtag hwx">x280</span></td><td>fused into Adam (its time shows in C)</td></tr>
+      <tr><td><span class="sw" style="background:var(--C)"></span>C · Adam</td><td><span class="hwtag hwx">x280</span></td><td>merge grads + project-bwd + optimizer step</td></tr>
+      <tr><td><span class="sw" style="background:var(--host)"></span>host</td><td><span class="hwtag hwh">host</span></td><td>gt upload + resample + dashboard preview render</td></tr>
+    </table>
+    <p class="sub" style="font-size:12.5px">These are the bars on the <a href="/training">training</a> page's "Pipeline stages" panel. Note the fusion: the Tensix render does fwd+bwd together (so <code>raster</code> carries both), and project-bwd is folded into Adam (so <code>D</code>=0, its cost lives in <code>C</code>).</p>
+  </div>
+
+  <!-- ================= RESIDENT ================= -->
+  <div class="view rs" id="v-rs">
+    <p class="lead">The <b>resident</b> backend runs the entire loop as <b>ttnn ops on the Tensix mesh</b> (all
+    ~110 cores), orchestrated by a device-resident program so the host is out of the per-op loop. No x280 hub —
+    params live in DRAM and every stage is a mesh kernel. Higher utilization (it spreads work across the whole
+    grid) at the cost of depending on tt-metal/ttnn.</p>
+
+    <div class="arch">
+      <div class="col host">
+        <h3>🖥 Host <span class="chip">ttnn / tt-metal</span></h3>
+        <div class="hw">launches the resident program, reads loss</div>
+        <ul>
+          <li>builds the op graph + uploads params/images</li>
+          <li>drives the step; host out of the per-op loop</li>
+          <li>reads loss / renders for the dashboard</li>
+        </ul>
+      </div>
+      <div class="col tensix" style="grid-column:span 2">
+        <h3>🔷 Tensix mesh <span class="chip">~110 cores</span></h3>
+        <div class="hw">every stage is a ttnn kernel across the full grid — params in DRAM</div>
+        <ul>
+          <li><b>B project</b> · <b>bin</b> · <b>raster + blend</b> · <b>loss</b> · <b>A raster-bwd</b> · <b>D project-bwd</b> · <b>C Adam</b> — all on the mesh</li>
+          <li>work distributed across all cores (no central hub) → higher device utilization</li>
+          <li>tilize / detilize / gather / scatter handled by the ttnn runtime</li>
+        </ul>
+      </div>
+    </div>
+
+    <table>
+      <tr><th>stage</th><th>hardware</th><th>what</th></tr>
+      <tr><td><span class="sw" style="background:var(--B)"></span>B · project fwd</td><td><span class="hwtag hwt">Tensix mesh</span></td><td>3D→2D projection</td></tr>
+      <tr><td><span class="sw" style="background:var(--bin)"></span>bin</td><td><span class="hwtag hwh">host/mesh</span></td><td>tile binning / sort</td></tr>
+      <tr><td><span class="sw" style="background:var(--raster)"></span>raster · blend</td><td><span class="hwtag hwt">Tensix mesh</span></td><td>forward render + alpha blend</td></tr>
+      <tr><td><span class="sw" style="background:var(--loss)"></span>loss</td><td><span class="hwtag hwt">Tensix mesh</span></td><td>image loss / D-SSIM</td></tr>
+      <tr><td><span class="sw" style="background:var(--A)"></span>A · raster bwd</td><td><span class="hwtag hwt">Tensix mesh</span></td><td>backward through the raster</td></tr>
+      <tr><td><span class="sw" style="background:var(--D)"></span>D · project bwd</td><td><span class="hwtag hwt">Tensix mesh</span></td><td>backward through projection</td></tr>
+      <tr><td><span class="sw" style="background:var(--C)"></span>C · Adam</td><td><span class="hwtag hwt">Tensix mesh</span></td><td>optimizer step</td></tr>
+    </table>
+
+    <div class="callout"><b>Bare-metal vs resident.</b> Resident spreads all 7 stages across the full mesh (well-utilized,
+    ~70 W) but is tied to tt-metal. Bare-metal centralizes projection/Adam on the 4-hart x280 and renders on a
+    worker grid over exalens (no tt-metal, full silicon control) — historically less utilized, but with wprod+wcons
+    it reaches parity step-time at lower power. Pick resident for turnkey throughput, bare-metal for control /
+    efficiency / poking the metal.</div>
+  </div>
+
+  <div class="links">
+    🔗 <a href="/docs/dram_map.html" target="_blank">DRAM map</a>
+    <a href="/docs/adam_cartoon.html" target="_blank">Adam cartoon</a>
+    <a href="/training">training monitor</a>
+  </div>
+</div>
+
+<script>
+  document.querySelectorAll(".tab").forEach(t=>t.onclick=()=>{
+    const v=t.dataset.v;
+    document.querySelectorAll(".tab").forEach(x=>x.classList.toggle("on",x.dataset.v===v));
+    document.querySelectorAll(".view").forEach(x=>x.classList.toggle("on",x.id==="v-"+v));
+  });
+</script>
+</body>
+</html>

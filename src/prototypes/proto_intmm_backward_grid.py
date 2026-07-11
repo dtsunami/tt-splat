@@ -15,8 +15,8 @@ import sys, os
 from pathlib import Path
 import numpy as np, torch, ttnn
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scratchpad.proto_intmm_backward_fused import READER, COMPUTE, WRITER, f2u, affine_exponent_device
-from scratchpad.proto_intmm_exp_affine import golden_exponent
+from prototypes.proto_intmm_backward_fused import READER, COMPUTE, WRITER, f2u, affine_exponent_device
+from prototypes.proto_intmm_exp_affine import golden_exponent
 
 TS = 32
 

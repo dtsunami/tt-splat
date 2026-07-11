@@ -17,7 +17,7 @@ class Pipe:
 st = dict(B=14.8, bin=2.1, raster=20.3, loss=1.0, A=34.0, D=25.1, C=3.0, step=97.9)
 u = build_update(step=10, total_steps=100, loss=0.08, n_gaussians=1024, camera_name="cam0.jpg",
                  render=np.zeros((8, 8, 3), np.float32), gt=np.zeros((8, 8, 3), np.float32),
-                 l1=0.1, ssim=12.0, mse=0.08, stage_timings=st)
+                 l1=0.1, psnr=12.0, mse=0.08, stage_timings=st)
 assert "stage_timings" in u and u["stage_timings"]["A"] == 34.0, u.get("stage_timings")
 # host path (no stage_timings) must NOT add the key
 u2 = build_update(step=1, total_steps=100, loss=0.1, n_gaussians=10, camera_name="c.jpg",
@@ -33,4 +33,13 @@ pc = c.get("/docs/pipeline_cartoon.html"); assert pc.status_code == 200 and "tra
 ac = c.get("/docs/adam_cartoon.html"); assert ac.status_code == 200 and "Adam" in ac.text
 assert c.get("/docs/nope.html").status_code == 404
 assert c.get("/docs/secrets.txt").status_code == 404
+
+# baremetal backend must map the het engine's native keys onto the canonical B/bin/raster/loss/A/D/C/step
+# schema (else every named stage bar reads 0.0 on the dashboard).
+from baremetal_resident import map_stage_timings
+bm = map_stage_timings({"proj": 0.072, "adam": 11.4, "o_bin": 0.09, "o_prod": 0.12,
+                        "o_rend": 0.02, "o_cons": 0.08, "gt_up": 0.05}, 11801.3)
+assert {"B", "bin", "raster", "loss", "A", "D", "C", "step"} <= set(bm), bm
+assert bm["C"] == 11400.0 and bm["B"] == 72.0 and bm["raster"] == 140.0, bm
+assert abs(sum(bm[k] for k in ("B", "bin", "raster", "A", "C", "loss")) - bm["step"]) < 0.5, bm  # bar fills
 print("WEBAPP_TELEMETRY_OK")

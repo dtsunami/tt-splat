@@ -20,7 +20,7 @@ import sys, os, struct, math
 from pathlib import Path
 import torch, ttnn
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scratchpad.proto_intmm_exp_affine import scene, golden_exponent, affine_operands, n_limb  # direction-B eval
+from prototypes.proto_intmm_exp_affine import scene, golden_exponent, affine_operands, n_limb  # direction-B eval
 
 HOME = (1, 1)
 TS = 32

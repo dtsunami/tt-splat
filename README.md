@@ -174,5 +174,48 @@ millions) and `docs/PERF_LOCALITY_PLAN.md` (data-locality / owner-reduce).
 
  TT_MAX_POINTS=50000 TT_SIZE=1600 TT_DEVICE_RESIDENT=1 ttgs blackhole work/nerf_data/stump --device-resident --output work/stump_test_v0
 
+ TT_MAX_POINTS=50000 TT_SIZE=1600 TT_DEVICE_BAREMETAL=1 ttgs blackhole work/nerf_data/stump --device-baremetal --output work/stump_test_bm0
+
+
 TT_MAX_POINTS=16 TT_SIZE=16 TT_DEVICE_BAREMETAL=1 ttgs blackhole work/nerf_data/stump --device-baremetal --output work/stump_bm_v0
  TT_MAX_POINTS=16 TT_SIZE=16 TT_DEVICE_BAREMETAL=1 ttgs blackhole work/nerf_data/stump --device-baremetal --output work/stump_bm_v0
+
+
+# force root port to Gen4 (16 GT/s) and retrain: Set back to Gen5 with =5:F
+
+sudo setpci -s 00:01.0 CAP_EXP+30.w=4:F     # Target Link Speed = Gen4  (use 3:F for Gen3)
+sudo setpci -s 00:01.0 CAP_EXP+10.w=20:20   # set Retrain Link bit
+cat /sys/bus/pci/devices/0000:01:00.0/current_link_speed   # expect "16.0 GT/s"
+
+
+Rung 3 — Persistent SPIROM ChipLimits edit: RECOMMENDED, and reversible
+This is the concrete path. The vdd_max the CMFW clamps against is FwTable.chip_limits.vdd_max, stored in the SPIROM boot-FS and loaded at boot.
+
+Schema (from pyluwen.so, luwen_api::chip::blackhole::spirom_tables::fw_table): FwTable (9 fields: fw_bundle_version, chip_limits, feature_enable, fan_table, dram_table, chip_harvesting_table, pci0/1_property_table, eth_property_table) contains ChipLimits with: asic_fmax, vdd_max, vdd_min, voltage_margin, tdp_limit, tdc_limit, thm_limit, tdc_fast_limit, therm_trip_l1_limit, bus_peak_limit, asic_fmin. cmfwcfg is parsed as this FwTable (proto field 1 = fw_bundle_version) — /home/starboy/tt-umd/device/arc/blackhole_spi_tt_device.cpp:251-286.
+
+pyluwen API on the PciChip/PciBlackhole (all confirmed in the .so):
+
+decode_boot_fs_table(tag_name) → returns a mutable dict (tt_flash reads cmfwcfg["fw_bundle_version"] this way — /home/starboy/bhtop/.venv/.../tt_flash/chip.py:269-270)
+get_spirom_table_spi_addr(tag_name), get_spirom_table_image_size(tag_name)
+encode_and_write_boot_fs_table(message, tag_name) (re-encodes proto + recomputes the boot-FS FD checksum)
+spi_read(addr, data), spi_write(addr, data) (raw bytes; luwen wraps SPI unlock/lock internally — the .so contains "Failed to unlock spi"/"Failed to lock spi", matching the C++ SPI_UNLOCK 0xC2/SPI_LOCK 0xC3 since fw 19.0 in blackhole_spi_tt_device.cpp:183-249)
+Which table holds the active 900 mV — determine empirically first. There are three candidate tables in precedence order:
+
+cmfwcfg = firmware default FwTable
+ccfgovra / ccfgovrb = field config-override banks that firmware decodes ON TOP OF cmfwcfg at boot (this is the sanctioned override mechanism used by tt-mod; firmware validates them by an internal cksum word, ignoring the FD data_crc) — /home/starboy/bhtop/.venv/.../tt_flash/blackhole.py:110-144
+boardcfg = board-specific FwTable, preserved across FW flashes — tt_flash/blackhole.py:37-107
+Decode all four and see which populates chip_limits.vdd_max = 900; edit that one (and if an override bank sets it, editing cmfwcfg alone will be masked).
+
+Reversible procedure (per chip):
+
+Back up raw bytes (do this before anything): addr = chip.get_spirom_table_spi_addr("cmfwcfg"); size = chip.get_spirom_table_image_size("cmfwcfg"); orig = bytearray(size); chip.spi_read(addr, orig) → save orig, addr to a file. Repeat for boardcfg/ccfgovra/ccfgovrb if they carry the limit.
+Edit: t = chip.decode_boot_fs_table("cmfwcfg"); t["chip_limits"]["vdd_max"] = 1000 (optionally bump asic_fmax for the higher-freq points; leave voltage_margin alone). chip.encode_and_write_boot_fs_table(t, "cmfwcfg").
+Note: 900 (0x384) and 1000 (0x3E8) are both 2-byte protobuf varints, so encoded length is unchanged → in-place, no FD spi_addr/image_size shift; encode_and_write recomputes the additive FD checksum (tt_flash/blackhole.py:19-34, boot_fs.py:109-127).
+Apply: warm reset (tt-smi -r 0) so CMFW reloads the table from SPI. Verify via get_telemetry().vdd_limits >> 16 == 1000, then force_vdd up to 1000 in ≤40 mV steps.
+Restore (reversible): chip.spi_write(saved_addr, saved_orig_bytes) then warm reset; telemetry should read vdd_max = 900 again. (Or re-decode/set 900/re-encode.)
+Risks to flag:
+
+A corrupt/invalid cmfwcfg can block boot — keep the raw backup; the re-encode must produce a valid checksum (pyluwen handles this, but verify by reading back with spi_read and comparing before reset — mirror tt_flash's perform_verify, flash.py:308-322).
+Confirm pyluwen's spi_write/encode_and_write actually unlocked SPI (fw ≥ 19.0 needs 0xC2/0xC3). If a write silently no-ops, send arc_msg(0xAA00|0xC2) before / 0xAA00|0xC3 after, or read-back-verify.
+vdd_max = 1000 only lifts the voltage clamp; tdc/tdp/thm clamps still apply. 1000 mV ≪ 1.3 V TSMC-6nm process max = electrically safe.
+Persistent across resets and (for boardcfg/ccfgovr) across FW reflashes — remember to restore when the Vmin campaign ends.
