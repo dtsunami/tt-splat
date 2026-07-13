@@ -24,6 +24,21 @@ if "--profile" in sys.argv:
     os.environ.setdefault("TT_METAL_PROFILER_MID_RUN_DUMP", "1")
     os.environ["TT_DEVICE_RESIDENT"] = "1"
 
+# TT_FAIR=1 — align the ttnn-resident path DOWN to bare-metal's common feature FLOOR for an apples-to-apples
+# A/B: DC-only color, every anti-NaN/AA guard OFF, and auto-densify OFF (fixed N). These trainer-level guards
+# are read at train_tt import, so set them here first; the cfg-driven knobs (sh_degree/densify/sh_warmup/
+# snapshot) are forced after load_config below, since cfg overrides env for those (train_tt.py:365-368).
+# The OBJECTIVE is the one knob you get to choose: TT_LOSS picks the SHARED loss both paths run (setdefault,
+# so `TT_FAIR=1 TT_LOSS=l1` = the fair floor at L1); it defaults to l2. Everything else is the fixed floor.
+if os.environ.get("TT_FAIR") == "1":
+    os.environ.setdefault("TT_LOSS", "l2")     # honor an explicit shared objective (l1/l2); else L2
+    for _k, _v in {"TT_AA": "0", "TT_SCALE_BAND": "0", "TT_GRAD_CLIP": "0",
+                   "TT_PROJ_SANITIZE": "0", "TT_SKIP_STEP": "0", "TT_DSSIM_DEVICE": "0",
+                   "TT_DENSIFY": "0", "TT_SH_WARMUP": "0"}.items():
+        os.environ[_k] = _v
+    print(f"[TT_FAIR] common-feature floor: {os.environ['TT_LOSS'].upper()} loss · DC-only (sh=0) · "
+          "no AA/scale-band/grad-clip/proj-floors/skip-nan · densify off (fixed N)")
+
 from ttgs.config import load as load_config
 from ttgs.backend.detect import Backend, BackendInfo
 from ttgs.viewer.dashboard import DashboardServer
@@ -59,6 +74,15 @@ def main():
     cfg = load_config(None)
     cfg.train.iterations = a.steps
     cfg.train.dashboard_every = 5
+    if os.environ.get("TT_FAIR") == "1":
+        # cfg overrides env for these, so force the aligned floor here too; also turn snapshots on so
+        # /compare + /replay get qualitative frames automatically.
+        for _f, _v in (("sh_degree", 0), ("densify", 0), ("sh_warmup", 0)):
+            try: setattr(cfg.train, _f, _v)
+            except Exception: pass
+        if getattr(cfg.train, "snapshot_every", 0) == 0:
+            try: cfg.train.snapshot_every = 25   # snapshots default to 25 now; only re-enable if explicitly off
+            except Exception: pass
     backend = tt_backend()
     print(f"backend: {backend}")
 

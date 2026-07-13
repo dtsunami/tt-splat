@@ -376,7 +376,8 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
               f"= {lr['mean']:.5f}")
     def make_opt(): return torch.optim.Adam([{"params": [P[k]], "lr": lr[k]} for k in tensors(P)])
     opt = make_opt()
-    pose, _pose_from = _sync_pose(None, cfg, len(views))   # #1 trainable per-camera 6-DoF extrinsic correction
+    pose, _pose_from = None, 1 << 30   # pose-opt REMOVED from the training loop — it cratered runs; it belongs to
+                                       # /pose only. Kept as None so the (now inert) pose guards short-circuit.
     if pose is not None:
         print(f"camera pose-opt: ON — {len(views)} cams, lr={getattr(cfg,'pose_opt_lr')} "
               f"reg={getattr(cfg,'pose_opt_reg')} from step {_pose_from}")
@@ -450,6 +451,43 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
               f"#2 densify guard {'ON' if _gd else 'off'} (TT_DENSIFY_GUARD) · "
               f"#3 skip-step {'ON' if trainer.skip_on_nan else 'off'} (TT_SKIP_STEP, patience {trainer.skip_patience}) · "
               f"checkpoint every {int(getattr(cfg, 'save_every', 0) or 0) or int(os.environ.get('TT_CKPT_EVERY','1000') or 0)} (--resume)")
+        # Run provenance → {output_dir}/{meta.json, env_snapshot.json, run.env}.
+        #   meta.json        = the CURATED fairness fingerprint the /compare page diffs (the confounds that
+        #                      must MATCH for a valid A/B). Both backends honor a configurable objective now.
+        #   env_snapshot.json= FULL provenance: every TT_* env var + resolved cfg.train + argv, so any run is
+        #                      exactly reproducible and self-documenting.
+        #   run.env          = the TT_* vars as a copy-paste line to reproduce the run.
+        # Errors are LOGGED, not swallowed — a missing meta.json should be visible, not silent.
+        try:
+            import json as _json
+            # Write provenance to the CANONICAL run dir — the one the dashboard writes telemetry.jsonl +
+            # snapshots/ to, which is what /compare reads. That's dashboard._output_dir (the top-level --output),
+            # NOT this function's output_dir (PipelineController passes the .../train subdir). Fall back to
+            # output_dir if there's no dashboard (headless).
+            _run_dir = Path(getattr(dashboard, "_output_dir", None) or output_dir)
+            _run_dir.mkdir(parents=True, exist_ok=True)
+            _bm = hasattr(trainer, "recover_from_wedge")   # the bare-metal marker (both backends have loss_type)
+            _tt_env = {k: v for k, v in sorted(os.environ.items()) if k.startswith("TT_")}
+            _meta = {"backend": "bare-metal" if _bm else "ttnn-resident",
+                     "loss": getattr(trainer, "loss_type", "l2"),
+                     "sh_degree": 0 if _bm else int(getattr(trainer, "deg", 0)),
+                     "aa": int(bool(getattr(trainer, "aa", False))),
+                     "scale_band": int(getattr(trainer, "scale_lo", None) is not None),
+                     "grad_clip": float(getattr(trainer, "grad_clip", 0.0) or 0.0),
+                     "proj_sanitize": int(bool(getattr(trainer, "proj_sanitize", False))),
+                     "skip_nan": int(bool(getattr(trainer, "skip_on_nan", False))),
+                     "size": int(HOST_SIZE), "n_init": int(ngauss)}
+            (_run_dir / "meta.json").write_text(_json.dumps(_meta, indent=2))
+            try:    _cfgt = {k: v for k, v in vars(getattr(cfg, "train", cfg)).items()
+                            if not k.startswith("_") and isinstance(v, (int, float, str, bool))}
+            except Exception: _cfgt = {}
+            _snap = {**_meta, "dataset": str(dataset_dir), "output": str(_run_dir),
+                     "argv": list(sys.argv), "env": _tt_env, "cfg_train": _cfgt}
+            (_run_dir / "env_snapshot.json").write_text(_json.dumps(_snap, indent=2))
+            (_run_dir / "run.env").write_text(" ".join(f"{k}={v}" for k, v in _tt_env.items()) + "\n")
+            print(f"  [provenance] meta.json + env_snapshot.json ({len(_tt_env)} TT_* vars) → {_run_dir}", flush=True)
+        except Exception as _e:
+            print(f"  [provenance] WARN: could not write run metadata: {_e}", flush=True)
         _lrm0 = trainer.adam.lr["mean"]                            # base mean LR for exp decay
         if dashboard is not None:
             dashboard.set_status("running", f"device-resident @ {HOST_SIZE}px")
@@ -482,9 +520,13 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
                 dashboard.wait_if_paused()
                 for cmd in dashboard.drain_commands():
                     t = cmd.get("type"); detail = ""
-                    if t == "focus_camera":
-                        focus = cmd.get("camera_name")
-                    elif t == "save":
+                    # CORE training controls only. Interactive pose/densify commands (focus_camera, pose_nudge,
+                    # densify_now, prune, reset_opacities, clamp_scale, splat_spawn, cull_region) are deliberately
+                    # NOT handled here — they belong to the /pose and /densify pages and must never reach the core
+                    # training loop: focus_camera pinned training to a single view (→ single-camera overfit) and
+                    # pose-opt cratered runs. Auto-densify still runs on its schedule below (that's training, not
+                    # the densify page).
+                    if t == "save":
                         _write_ply(ply, trainer.params_host())
                     elif t == "update_config":
                         ch = _apply_config(cfg, cmd, dashboard)
@@ -492,60 +534,25 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
                         if any(k.startswith("densify") for k in ch):
                             _df, _du, _de = _densify_window(cfg); _dgt = float(getattr(cfg, "densify_grad_threshold", 0.0) or 0.0)
                         if "opacity_reset_every" in ch: _ore = int(getattr(cfg, "opacity_reset_every", 0) or 0)
-                        if "densify" in ch: DENSIFY_ON = int(getattr(cfg, "densify", 0) or 0)   # #5 live on/off
-                        if any(k.startswith("pose_opt") for k in ch):   # #1 (re)build/retune pose-opt live
-                            pose, _pose_from = _sync_pose(pose, cfg, len(views))
+                        if "densify" in ch: DENSIFY_ON = int(getattr(cfg, "densify", 0) or 0)   # #5 live auto-densify on/off
                         detail = ",".join(f"{k}={v}" for k, v in ch.items())
-                    elif t == "pose_nudge":                        # interactive "grab the camera"
-                        _ix = name2idx.get(cmd.get("camera_name"))
-                        if pose is not None and _ix is not None:
-                            pose.nudge(_ix, cmd.get("omega", (0, 0, 0)), cmd.get("trans", (0, 0, 0)))
-                            detail = f"{cmd.get('camera_name')} dω={cmd.get('omega')} dt={cmd.get('trans')}"
                     elif t == "reload_masks":
                         _reload_mask(cmd.get("image_name")); detail = cmd.get("image_name", "")
-                    elif t == "prune":
-                        ngauss = trainer.prune(float(cmd.get("threshold", 0.005))); detail = f"-> {ngauss}"
-                    elif t == "reset_opacities":
-                        trainer.reset_opacities()
-                    elif t == "clamp_scale":
-                        trainer.clamp_scale(float(cmd.get("max_log_scale", 2.5)))
                     elif t == "set_lr":
                         trainer.set_lr(float(cmd.get("lr_factor", 1.0)))
-                    elif t == "densify_now":
-                        _st = trainer.densify(grad_threshold=_dgt, n_max=DENSIFY_MAX); ngauss = trainer.N
-                        detail = f"clone={_st['clone']} split={_st['split']} prune={_st['prune']} -> {ngauss}"
-                        if _st.get('reason'): detail += f"  NO-OP: {_st['reason']} (Adam kept)"
-                        print(f"  [resident densify_now] {detail}")
-                        dashboard.log_densify(_st, step)
-                    elif t == "splat_spawn":                       # bubble gun
-                        _ix = name2idx.get(cmd.get("camera_name"))
-                        if _ix is not None and cmd.get("points"):
-                            _u, _v, _zc = _project_uvz(trainer.params_host(), views[_ix])
-                            _mns, _cls = _unproject_spawn(_u, _v, _zc, views[_ix], cmd["points"], targets[_ix],
-                                                          int(cmd.get("n_per", 3)), float(cmd.get("brush", 4.0)))
-                            if len(_mns):
-                                ngauss = trainer.spawn(_mns, _cls); detail = f"+{len(_mns)} -> {ngauss}"
-                                print(f"  [resident bubble-gun] +{len(_mns)} -> {ngauss}")
-                    elif t == "cull_region":                       # bubble gun: eraser
-                        _ix = name2idx.get(cmd.get("camera_name"))
-                        if _ix is not None and cmd.get("points"):
-                            _u, _v, _zc = _project_uvz(trainer.params_host(), views[_ix])
-                            _sel = _select_region(_u, _v, _zc, cmd["points"], float(cmd.get("brush", 6.0)))
-                            if _sel.any():
-                                ngauss = trainer.cull(~_sel); detail = f"-{int(_sel.sum())} -> {ngauss}"
-                                print(f"  [resident eraser] -{int(_sel.sum())} -> {ngauss}")
+                    elif t == "set_loss":                          # live objective hot-swap (l1/l2/l1_dssim)
+                        _li = trainer.set_loss(cmd.get("loss_type"), cmd.get("lambda_dssim"))
+                        detail = f"-> {_li['loss_type']}" + (f" λ={_li['lambda_dssim']}" if _li['loss_type'] == 'l1_dssim' else "")
                     dashboard.log_command(t, step, detail, {"n_gaussians": ngauss})
 
-            vi = (step - 1) % len(views)
-            if focus is not None:
-                cand = [i for i, v in enumerate(views) if v[6] == focus]; vi = cand[0] if cand else vi
+            vi = (step - 1) % len(views)           # rotate through ALL cameras every step (no focus pin)
             cam, gt, pm = views[vi], targets[vi], masks[vi]
             mask = (pm.detach().cpu().numpy() if torch.is_tensor(pm) else np.asarray(pm)) if pm is not None else None
             gmask = dashboard.get_mask() if dashboard is not None else None
             if gmask is not None and np.asarray(gmask).shape[:2] == (H, W):
                 gm = np.asarray(gmask, np.float64); mask = gm if mask is None else mask * gm
-            cam_use = pose.corrected_cam(vi, cam) if pose is not None else cam   # #1 apply trainable extrinsics
-            trainer.want_screen = pose is not None and step >= _pose_from   # bare-metal: read pose screen only when active
+            cam_use = cam                          # pose-opt removed from training render (belongs in /pose only)
+            trainer.want_screen = False
             trainer.view_idx = vi                                          # bare-metal: upload each gt ONCE (resident views)
             trainer.want_preview = dashboard is not None and (step == 1 or step % every == 0)  # skip the host render off-refresh
             try:
@@ -585,9 +592,6 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
                 try: _wedge_snap = trainer.snapshot_state()
                 except (KeyboardInterrupt, SystemExit): raise
                 except BaseException: pass                        # best-effort; a wedge here (BaseException) is caught next step
-            if pose is not None and step >= _pose_from and trainer.last_screen is not None:
-                pose.resident_grad(vi, trainer.last_screen, cam_use)   # analytic dL/dδ from device 2D grads
-                pose.step()
             if DENSIFY_ON and _df <= step <= _du and step % _de == 0:
                 _st = trainer.densify(grad_threshold=_dgt, n_max=DENSIFY_MAX); ngauss = trainer.N
                 print(f"  [densify auto@{step}] clone={_st['clone']} split={_st['split']} "
@@ -601,17 +605,12 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
             if dashboard is not None and (step == 1 or step % every == 0):
                 g = (gt.detach().cpu().numpy() if torch.is_tensor(gt) else np.asarray(gt)).astype(np.float32)
                 g = np.clip(g, 0, 1); r = np.clip(img, 0, 1)
-                _pc = None
-                if pose is not None:                         # #1 surface this camera's pose correction magnitude
-                    _dw, _dt = pose.magnitude(vi); _pc = {"dw_deg": math.degrees(_dw), "dt": _dt}
                 dashboard.push_update(build_update(
                     step=step, total_steps=total, loss=loss, n_gaussians=ngauss,
                     camera_name=cam[6], render=r, gt=g, is_paused=dashboard.is_paused,
-                    focus_camera=focus, l1=float(abs(r - g).mean()), mse=float(((r - g) ** 2).mean()),
+                    focus_camera=None, l1=float(abs(r - g).mean()), mse=float(((r - g) ** 2).mean()),
                     psnr=psnr(torch.tensor(r), torch.tensor(g)), stage_timings=trainer.step_log[-1],
-                    pose_corr=_pc))
-                if pose is not None:                         # flag scrubber: full per-camera 6-DoF δ trajectory
-                    dashboard.push_pose(step, pose.delta.detach().cpu().numpy().astype(float).tolist(), focus)
+                    pose_corr=None))
                 if step == 1 or step % max(every * 5, 100) == 0:   # 3D point cloud (subsampled; coarse cadence)
                     _ph = trainer.params_host()
                     _m = _ph["mean"].detach().cpu().numpy()
@@ -668,21 +667,13 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
             dashboard.wait_if_paused()
             for cmd in dashboard.drain_commands():
                 t = cmd.get("type"); rebuilt = False; detail = ""
+                # CORE controls only — interactive pose/densify commands (focus_camera, pose_nudge, densify_now,
+                # prune, reset_opacities, clamp_scale, splat_spawn, cull_region) are NOT handled in the training
+                # loop; they belong to /pose and /densify (see the resident-loop note). Auto-densify still runs
+                # on schedule below.
                 with torch.no_grad():
-                    if t == "reset_opacities":
-                        P["op"].fill_(float(torch.logit(torch.tensor(0.01)))); rebuilt = True
-                    elif t == "prune":
-                        keep = torch.sigmoid(P["op"]) > float(cmd.get("threshold", 0.02))
-                        if keep.any():
-                            for k in tensors(P): P[k] = P[k][keep].clone().requires_grad_()
-                            rebuilt = True
-                        detail = f"-> {int(P['mean'].shape[0])}"
-                    elif t == "clamp_scale":
-                        P["scale"].clamp_(max=float(cmd.get("max_log_scale", 2.0)))
-                    elif t == "set_lr":
+                    if t == "set_lr":
                         for g in opt.param_groups: g["lr"] *= float(cmd.get("lr_factor", 1.0))
-                    elif t == "focus_camera":
-                        focus = cmd.get("camera_name")
                     elif t == "save":
                         _write_ply(ply, P)
                     elif t == "reload_masks":
@@ -693,55 +684,19 @@ def run(dataset_dir, output_dir, cfg, backend, resume=False, viewer_port=None,
                         if any(k.startswith("densify") for k in ch):
                             _df, _du, _de = _densify_window(cfg); _dgt = float(getattr(cfg, "densify_grad_threshold", 0.0) or 0.0)
                         if "opacity_reset_every" in ch: _ore = int(getattr(cfg, "opacity_reset_every", 0) or 0)
-                        if "densify" in ch: DENSIFY_ON = int(getattr(cfg, "densify", 0) or 0)   # #5 live on/off
-                        if any(k.startswith("pose_opt") for k in ch):   # #1 (re)build/retune pose-opt live
-                            pose, _pose_from = _sync_pose(pose, cfg, len(views))
+                        if "densify" in ch: DENSIFY_ON = int(getattr(cfg, "densify", 0) or 0)   # #5 live auto-densify on/off
                         detail = ",".join(f"{k}={v}" for k, v in ch.items())
-                    elif t == "pose_nudge":                        # interactive "grab the camera"
-                        _ix = name2idx.get(cmd.get("camera_name"))
-                        if pose is not None and _ix is not None:
-                            pose.nudge(_ix, cmd.get("omega", (0, 0, 0)), cmd.get("trans", (0, 0, 0)))
-                            detail = f"{cmd.get('camera_name')} dω={cmd.get('omega')} dt={cmd.get('trans')}"
-                    elif t == "densify_now":
-                        P, _st = _densify_params(P, gpos, gacc, cfg, tensors)
-                        opt = make_opt(); gpos = torch.zeros(P["mean"].shape[0], dtype=torch.float64); gacc = 0
-                        detail = f"clone={_st['clone']} split={_st['split']} prune={_st['prune']} -> {_st['n_after']}"
-                        print(f"  [host densify_now] {detail}")
-                        dashboard.log_densify(_st, step)
-                    elif t == "splat_spawn":                       # bubble gun
-                        _ix = name2idx.get(cmd.get("camera_name"))
-                        if _ix is not None and cmd.get("points"):
-                            _u, _v, _zc = _project_uvz({k: P[k].detach() for k in P}, views[_ix])
-                            _mns, _cls = _unproject_spawn(_u, _v, _zc, views[_ix], cmd["points"], targets[_ix],
-                                                          int(cmd.get("n_per", 3)), float(cmd.get("brush", 4.0)))
-                            if len(_mns):
-                                from densify import spawn_gaussians
-                                P = spawn_gaussians({k: P[k].detach() for k in P},
-                                                    torch.as_tensor(_mns), torch.as_tensor(_cls))
-                                for k in tensors(P): P[k] = P[k].requires_grad_()
-                                rebuilt = True; detail = f"+{len(_mns)} -> {P['mean'].shape[0]}"
-                    elif t == "cull_region":                       # bubble gun: eraser
-                        _ix = name2idx.get(cmd.get("camera_name"))
-                        if _ix is not None and cmd.get("points"):
-                            _u, _v, _zc = _project_uvz({k: P[k].detach() for k in P}, views[_ix])
-                            _sel = _select_region(_u, _v, _zc, cmd["points"], float(cmd.get("brush", 6.0)))
-                            if _sel.any() and int((~_sel).sum()) > 0:
-                                _keep = torch.as_tensor(~_sel)
-                                for k in tensors(P): P[k] = P[k][_keep].clone().requires_grad_()
-                                rebuilt = True; detail = f"-{int(_sel.sum())} -> {P['mean'].shape[0]}"
                 if rebuilt:
                     opt = make_opt()
                     gpos = torch.zeros(P["mean"].shape[0], dtype=torch.float64); gacc = 0   # N changed
                 dashboard.log_command(t, step, detail, {"n_gaussians": P["mean"].shape[0]})
 
-        vi = (step - 1) % len(views)
-        if focus is not None:
-            cand = [i for i, v in enumerate(views) if v[6] == focus]; vi = cand[0] if cand else vi
+        vi = (step - 1) % len(views)           # rotate through ALL cameras every step (no focus pin)
         cam, gt, pm = views[vi], targets[vi], masks[vi]
         if SH_WARMUP > 0:                                       # #2 ramp the effective SH degree 0->full
             P["deg"] = min(_deg_full, (step - 1) // SH_WARMUP)
-        pose_active = pose is not None and step >= _pose_from   # #1 trainable extrinsics (autograd through cam)
-        cam_use = pose.corrected_cam(vi, cam, differentiable=pose_active) if pose is not None else cam
+        pose_active = False                     # pose-opt removed from training render (belongs in /pose only)
+        cam_use = cam
         img = _train_render(P, cam_use, H, W, PX, PY)         # host autograd OR device fwd+bwd
         wmask = (pm if torch.is_tensor(pm) else torch.tensor(pm, dtype=torch.float64)) if pm is not None else None
         gmask = dashboard.get_mask() if dashboard is not None else None

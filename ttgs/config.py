@@ -63,7 +63,8 @@ class TrainConfig:
     scene_scale_lr: int = 1    # #4 scale mean LR by scene extent so one config transfers across captures (0/1)
     viewer_every: int = 100   # push live viewer update every N steps (when --live)
     dashboard_every: int = 25  # push dashboard snapshot every N steps; first frame always at step 1
-    snapshot_every: int = 0    # save per-camera render snapshots every N steps (0 = disabled)
+    snapshot_every: int = 25   # save per-camera render snapshots every N steps (0 = disabled); 25 suits short
+                               # experiment runs (raise it for 30k-step runs — snapshots are render+diff+json per cam)
 
 
 @dataclass

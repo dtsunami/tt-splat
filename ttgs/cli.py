@@ -411,6 +411,39 @@ def blackhole(
     raise typer.Exit(subprocess.call(cmd, env=env))
 
 
+# ─── compare ───────────────────────────────────────────────────────────────────
+
+@app.command()
+def compare(
+    runs_root: Path = typer.Argument(Path("work"),
+                                     help="Dir whose child folders are runs (--output dirs with "
+                                          "telemetry.jsonl / snapshots/)", metavar="RUNS_DIR"),
+    port: int = typer.Option(7862, "--port", "-p",
+                             help="Viewer port (default 7862 so it coexists with a live 7860 dashboard)"),
+    host: str = typer.Option("0.0.0.0", "--host",
+                             help="Interface to bind (0.0.0.0 = all IPs; 127.0.0.1 = local-only)"),
+) -> None:
+    """[bold]Compare + replay recorded runs[/] — a training-free viewer.
+
+    Stands up ONLY the /compare and /replay pages against runs already recorded
+    under RUNS_DIR (no device, no ttnn, no dataset, no training kicked off). It reads
+    telemetry.jsonl + snapshots/ straight off disk, so it boots instantly and runs
+    alongside a live training dashboard on its own port.
+
+    Examples:
+
+      ttgs compare work                 # compare every recorded run under work/
+      ttgs compare work --port 7862
+
+    Then open [bold]http://localhost:7862/compare[/]  (or /replay)
+    """
+    if not runs_root.exists():
+        console.print(f"[bold red]error:[/] runs dir not found: {runs_root}")
+        raise typer.Exit(1)
+    from ttgs.viewer.dashboard import run_compare_server
+    run_compare_server(runs_root, port=port, host=host)
+
+
 # ─── info ────────────────────────────────────────────────────────────────────
 
 @app.command()

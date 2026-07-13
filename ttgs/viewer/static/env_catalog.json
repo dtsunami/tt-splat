@@ -1,0 +1,985 @@
+{
+ "vars": [
+  {
+   "name": "TT_DEVICE_BAREMETAL",
+   "default": "0",
+   "kind": "flag",
+   "category": "backend",
+   "applies": "baremetal",
+   "summary": "Enable the bare-metal heterogeneous backend (exalens + x280, no ttnn/tt-metal).",
+   "file": "server/train_tt.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Selects BareMetalResidentTrainer, sharing the same resident loop contract as the ttnn path. Enable to run the het/x280 bare-metal backend that bypasses tt-metal entirely."
+  },
+  {
+   "name": "TT_DEVICE_RENDER",
+   "default": "0",
+   "kind": "flag",
+   "category": "backend",
+   "applies": "ttnn",
+   "summary": "Render the dashboard display frame on the Blackhole (M14 rasterizer) instead of on the host.",
+   "file": "server/train_tt.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Selects the on-device (ttnn) path for the dashboard preview frame only. Enable to exercise/validate the device rasterizer for display; leave off to render the preview on host."
+  },
+  {
+   "name": "TT_DEVICE_RESIDENT",
+   "default": "0",
+   "kind": "flag",
+   "category": "backend",
+   "applies": "ttnn",
+   "summary": "Enable the full device-resident ttnn training loop (B/raster/A/D/C plus Adam kept on-device).",
+   "file": "server/train_tt.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Selects DeviceResidentTrainer so the entire optimize loop stays on the Blackhole. serve_blackhole forces this on under --profile and reads it at train_tt import time; enable for the resident perf path."
+  },
+  {
+   "name": "TT_DEVICE_TRAIN",
+   "default": "0",
+   "kind": "flag",
+   "category": "backend",
+   "applies": "ttnn",
+   "summary": "Run the fwd+bwd training gradients on the Blackhole (Phase 2a M16 bridge) instead of host autograd.",
+   "file": "server/train_tt.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Routes _train_render to device_raster.render_train (differentiable device path), falling back loudly to host autograd on any device error. Enable for the device gradient path; backward is host-tile-looped so it can be slow."
+  },
+  {
+   "name": "TT_METAL_HOME",
+   "default": "",
+   "kind": "str",
+   "category": "backend",
+   "applies": "host",
+   "summary": "Filesystem path to the built tt-metal tree (device runtime root), surfaced in the `ttgs info` doctor table.",
+   "file": "ttgs/cli.py",
+   "values": [],
+   "detail": "Read by the `ttgs info` command to report Blackhole runtime status: green when set and the directory exists, yellow when set but missing, red/'unset' otherwise. In this slice the value only drives the diagnostic display; point it (alongside TT_METAL_RUNTIME_ROOT) at the ~/tt-metal build so ttnn/tt-metal actually resolve."
+  },
+  {
+   "name": "TT_ONDEV_ORCH",
+   "default": "1",
+   "kind": "flag",
+   "category": "backend",
+   "applies": "baremetal",
+   "summary": "Selects the fully on-device orchestration path where the x280 bins and dispatches batches, taking the host out of the per-batch loop.",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "When 1 (default) the host issues a single cmd10 doorbell and the x280 autonomously loops over occupied tiles dispatching to the W workers (no PUB readback, host bin, or per-batch cmd9 relay); set 0 to fall back to the host-bin reference path that reads PUB and bins on the CPU."
+  },
+  {
+   "name": "TT_SH_WARMUP",
+   "default": "1000",
+   "kind": "int",
+   "category": "color-sh",
+   "applies": "both",
+   "summary": "Steps per spherical-harmonics band before the next SH degree is unlocked (0 = full degree from step 1).",
+   "file": "server/train_tt.py",
+   "values": [],
+   "detail": "Recipe-gap #2; read at import as SH_WARMUP and seeded into cfg.sh_warmup when set. Larger warmups stabilize color/SH learning; set 0 to train the full SH degree immediately (TT_FAIR forces 0)."
+  },
+  {
+   "name": "TT_CKPT_EVERY",
+   "default": "1000",
+   "kind": "int",
+   "category": "dashboard-output",
+   "applies": "both",
+   "summary": "Checkpoint cadence: write a resumable splat.ply every N steps (cfg.save_every overrides).",
+   "file": "server/train_tt.py",
+   "values": [],
+   "detail": "Used only when cfg.save_every is unset; the resident loop writes the latest ply (NaN-guarded) every N steps for --resume. Lower for more frequent checkpoints at more I/O; raise to reduce disk churn."
+  },
+  {
+   "name": "TT_CKPT_UNIQUE",
+   "default": "1",
+   "kind": "flag",
+   "category": "dashboard-output",
+   "applies": "both",
+   "summary": "Also keep every intermediate checkpoint as a distinct {outdir}_{step}.ply (and _final.ply).",
+   "file": "server/train_tt.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Read as == '1' at each checkpoint and at run end; when on, keeps step-tagged plys instead of only overwriting splat.ply. Enable to retain full checkpoint history; disable to save disk by keeping just the latest."
+  },
+  {
+   "name": "TT_DENSIFY",
+   "default": "1",
+   "kind": "flag",
+   "category": "densify",
+   "applies": "both",
+   "summary": "Toggle adaptive clone/split/prune densification (cfg-driven; also seeds cfg.densify).",
+   "file": "server/train_tt.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Read at import as DENSIFY_ON (literal default '1') and seeded into cfg via _seed_cfg_from_env when set; the code note warns auto-densify is EXPERIMENTAL and effectively default-OFF without paired opacity-reset/scale-prune, so opt in explicitly with TT_DENSIFY=1."
+  },
+  {
+   "name": "TT_DENSIFY_GUARD",
+   "default": "1",
+   "kind": "flag",
+   "category": "densify",
+   "applies": "both",
+   "summary": "Prune collapsed splats and unit-quat children during densify.",
+   "file": "server/device_resident.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Anti-NaN guard #2 passed into densify_3d: prunes degenerate/collapsed splats and unit-quaternion children (default ON; read at device_resident.py:399 and baremetal_resident.py:397). Disable only to compare against unguarded densification."
+  },
+  {
+   "name": "TT_DENSIFY_MAX",
+   "default": "=TT_MAX_POINTS (1200; 10000000 if unlimited)",
+   "kind": "int",
+   "category": "densify",
+   "applies": "both",
+   "summary": "Hard cap on the Gaussian count during densification; may only lower the capacity, never exceed it.",
+   "file": "server/train_tt.py",
+   "values": [],
+   "detail": "Defaults to the TT_MAX_POINTS cap (_cap = HOST_MAX_POINTS, or 10,000,000 when unlimited) and is min()'d against it so it can only tighten the limit for tests. Lower it to bound densify growth below the buffer capacity."
+  },
+  {
+   "name": "TT_TARGET_POINTS",
+   "default": "0",
+   "kind": "int",
+   "category": "densify",
+   "applies": "both",
+   "summary": "Seed the Gaussian set up to N via jittered replication of the SfM points (for scale tests).",
+   "file": "server/train_tt.py",
+   "values": [],
+   "detail": "Read in run(); when >current count, points are repeated with small positional jitter to reach N, clamped to TT_MAX_POINTS. Use to benchmark scaling at a target count; 0 leaves the SfM seed untouched."
+  },
+  {
+   "name": "TT_BM_BREADCRUMB",
+   "default": "0",
+   "kind": "flag",
+   "category": "diagnostics",
+   "applies": "baremetal",
+   "summary": "Polls the device X_PROG breadcrumb during barrier waits so a NoC hang can be reported with the last-good op.",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "When 1, the _het/_het_multi wait loops read X_PROG each poll and, if NoC0 dies, raise a decoded 'NoC-WEDGE' error naming the wedging cmd/tile/breadcrumb (recover via tt-smi -r 0); off by default to skip the extra per-poll read. Enable when diagnosing NoC wedges.  (source default: )"
+  },
+  {
+   "name": "TT_BM_DEAD_HART",
+   "default": "-1",
+   "kind": "int",
+   "category": "diagnostics",
+   "applies": "baremetal",
+   "summary": "Diagnostic: skip booting the given x280 hart index so its heartbeat stays frozen, to test the watchdog abort path.",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [],
+   "detail": "-1 (default) boots all harts; setting a hart index leaves that hart genuinely dead (heartbeat frozen) so the het-barrier watchdog should detect it and abort. Use only to validate watchdog/abort handling."
+  },
+  {
+   "name": "TT_BM_DIAG",
+   "default": "0",
+   "kind": "flag",
+   "category": "diagnostics",
+   "applies": "host",
+   "summary": "Captures per-phase het-barrier breadcrumbs into an in-process diag log after each on-device orchestration step.",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "When 1, appends ('post-cmd10', step, ms, hart_diag()) records to self.diag_log for post-mortem analysis of barrier progress; off by default to avoid the per-step readback overhead. Enable when debugging barrier/hart stalls."
+  },
+  {
+   "name": "TT_BM_FAULT_STEP",
+   "default": "0",
+   "kind": "int",
+   "category": "diagnostics",
+   "applies": "baremetal",
+   "summary": "Inject one wedge-like fault at this step number to test auto-recovery.",
+   "file": "server/baremetal_resident.py",
+   "values": [],
+   "detail": "Self-test: at step == value raises a real TimeoutDeviceRegisterError once (then resets itself to 0) so the auto-recover path is exercised; 0 disables. Diagnostics only."
+  },
+  {
+   "name": "TT_BM_PHASE",
+   "default": "0",
+   "kind": "flag",
+   "category": "diagnostics",
+   "applies": "baremetal",
+   "summary": "Print the true per-phase wall-time breakdown each step.",
+   "file": "server/baremetal_resident.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "When '1', logs resample/gt_up/proj/orch10[bin,prod,rend,cons]/adam/screen/preview timings so the host 'loss' bar is not guessed; off by default (compares == '1', no default). Diagnostics only.  (source default: )"
+  },
+  {
+   "name": "TT_BM_PROFILE",
+   "default": "0",
+   "kind": "flag",
+   "category": "diagnostics",
+   "applies": "host",
+   "summary": "Prints the per-step W4 orch10 timing breakdown (bin / produce / render-wait / consume, batches, occ tiles, capped/non-finite counts) to stdout.",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "The profile is always computed into self.last_profile; this flag only gates the [prof] console line used to decide whether to widen the worker grid (render-wait bound) or accept the x280 hub as the wall (bin/produce/consume bound). Enable to watch the pipeline breakdown live.  (source default: )"
+  },
+  {
+   "name": "TT_BM_STALL_SLOT",
+   "default": "",
+   "kind": "str",
+   "category": "diagnostics",
+   "applies": "baremetal",
+   "summary": "Diagnostic: comma-separated worker-slot indices whose conductor is deliberately not booted, inducing an ack stall.",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [],
+   "detail": "Empty (default) boots every conductor; listed slots skip the BareMetal conductor boot so their ACK never arrives, exercising the barrier/timeout handling. Use only to reproduce stalled-ack failures."
+  },
+  {
+   "name": "TT_DEBUG",
+   "default": "0",
+   "kind": "flag",
+   "category": "diagnostics",
+   "applies": "ttnn",
+   "summary": "Enables per-step numerical-stability triage logging in step().",
+   "file": "server/device_resident.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "When set, step() prints finite-stats/NaN triage flagging the first non-finite stage; parsed with int() and used as a boolean gate. Leave off in normal runs (adds per-step host work), turn on to diagnose divergence."
+  },
+  {
+   "name": "TT_FAIR",
+   "default": "0",
+   "kind": "flag",
+   "category": "diagnostics",
+   "applies": "host",
+   "summary": "Align the ttnn-resident path down to the bare-metal common-feature floor for an apples-to-apples A/B.",
+   "file": "server/serve_blackhole.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "When '1' (read in the host launcher), forces DC-only color and every AA/scale-band/grad-clip/proj-sanitize/skip-nan/dssim/densify/sh-warmup guard OFF (via setdefault/assignment + cfg overrides), enabling snapshots for /compare. Set only for controlled A/B benchmarking, not real training.  (source default: )"
+  },
+  {
+   "name": "TT_FORCE_BLOCKED",
+   "default": "0",
+   "kind": "flag",
+   "values": [
+    "0",
+    "1"
+   ],
+   "category": "diagnostics",
+   "applies": "baremetal",
+   "summary": "Force the blocked raster code path (parity/perf test) instead of the normal path.",
+   "detail": "Set by the parity harness to exercise the blocked path at a given resolution against the normal path. Diagnostic; leave 0 for normal runs.",
+   "file": "tests/integration/test_S4_argpack.py"
+  },
+  {
+   "name": "TT_METAL_PROFILER_DIR",
+   "default": "",
+   "kind": "str",
+   "category": "diagnostics",
+   "applies": "ttnn",
+   "summary": "Override directory for the tt-metal device profiler CSV.",
+   "file": "server/profiler.py",
+   "values": [],
+   "detail": "Base dir where the profiler looks for profile_log_device.csv; if unset falls back to $TT_METAL_HOME/generated/profiler. Only read when the DeviceProfiler is active."
+  },
+  {
+   "name": "TT_PROFILE",
+   "default": "0",
+   "kind": "flag",
+   "category": "diagnostics",
+   "applies": "ttnn",
+   "summary": "Enables the live per-step device compute-utilization profiler.",
+   "file": "server/device_resident.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Brings up DeviceProfiler for at-a-glance per-step device util (tt-metal device profiler); adds a per-step device round-trip and CSV flush, so keep off unless profiling."
+  },
+  {
+   "name": "TT_SMI_TELEM",
+   "default": "1",
+   "kind": "flag",
+   "category": "diagnostics",
+   "applies": "host",
+   "summary": "Opt-out switch for the Blackhole hardware-telemetry monitor (tt-smi power/temp/clock polling).",
+   "file": "ttgs/backend/tt_monitor.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Read in TtSmiMonitor.__init__; the monitor is marked available only if tt-smi is on PATH, /dev/tenstorrent/0 exists, AND this equals '1' (the default). Set it to '0' (or anything != '1') to suppress all `tt-smi -s --snapshot_no_tty` subprocess spawns so the dashboard GPU panel stays hidden."
+  },
+  {
+   "name": "TT_STAR",
+   "default": "0",
+   "kind": "flag",
+   "category": "diagnostics",
+   "applies": "ttnn",
+   "summary": "Enables multi-objective (star) point logging.",
+   "file": "server/device_resident.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "When '1', instantiates a StarLogger that records this step's real PSNR plus periodically sampled power and wall-time for multi-objective (quality vs speed vs power) analysis; off by default (compares == '1', no default), adds sampling overhead.  (source default: )"
+  },
+  {
+   "name": "TT_STAR_EVERY",
+   "default": "",
+   "kind": "int",
+   "values": [],
+   "category": "diagnostics",
+   "applies": "both",
+   "summary": "star_compare cadence: assemble one ObjectiveVector every N steps for cross-run comparison.",
+   "detail": "Controls how often the star_compare probe samples the loop's objective vector. Lower for finer sampling at more overhead; unset uses the caller default.",
+   "file": "server/objective.py"
+  },
+  {
+   "name": "TT_STAR_LOG",
+   "default": "",
+   "kind": "str",
+   "values": [],
+   "category": "diagnostics",
+   "applies": "both",
+   "summary": "star_compare output log path for the per-step ObjectiveVector stream.",
+   "detail": "File path the star_compare probe writes to; overrides the caller's log_path. Unset disables/uses the default path.",
+   "file": "server/objective.py"
+  },
+  {
+   "name": "TT_STAR_POWER_EVERY",
+   "default": "",
+   "kind": "int",
+   "values": [],
+   "category": "diagnostics",
+   "applies": "both",
+   "summary": "star_compare power-sampling cadence: read device power every N steps.",
+   "detail": "How often the star_compare probe samples board power. Independent of TT_STAR_EVERY; unset uses the caller default.",
+   "file": "server/objective.py"
+  },
+  {
+   "name": "TT_STAR_TAG",
+   "default": "",
+   "kind": "str",
+   "values": [],
+   "category": "diagnostics",
+   "applies": "both",
+   "summary": "star_compare run tag (env value wins over the caller's tag, e.g. a kernel-path label).",
+   "detail": "Labels a star_compare run for later grouping; the env value takes precedence over any caller-supplied tag.",
+   "file": "server/objective.py"
+  },
+  {
+   "name": "TT_TGT",
+   "default": "",
+   "kind": "enum",
+   "values": [
+    "",
+    "rand"
+   ],
+   "category": "diagnostics",
+   "applies": "baremetal",
+   "summary": "Target-image source for kernel bring-up tests; 'rand' uses a high-entropy random target.",
+   "detail": "Set 'rand' to stress the produce/raster path with a high-entropy target instead of the real gt. Diagnostic only; leave unset for normal training.",
+   "file": "barrier_diag.py"
+  },
+  {
+   "name": "TT_BM_LOSS_MODE",
+   "default": "0",
+   "kind": "int",
+   "category": "objective",
+   "applies": "baremetal",
+   "summary": "Seeds the initial objective/loss-mode word written to each resident Tensix worker's L1.",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [],
+   "detail": "Written to the workers' LOSS_MODE_A register at init (baremetal_resident maps TT_LOSS to the same mode and can hot-swap it via set_loss()); it selects which loss the device-resident Tensix compute uses. Change it to pick the training objective at startup."
+  },
+  {
+   "name": "TT_DSSIM_DEVICE",
+   "default": "1",
+   "kind": "flag",
+   "category": "objective",
+   "applies": "ttnn",
+   "summary": "Runs the L1+D-SSIM loss and dL/dimage on the Blackhole instead of the host.",
+   "file": "server/device_resident.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Only relevant for l1_dssim; ON computes the matmul-blur D-SSIM on device to kill ~300-420ms/step of host SSIM (masked frames still fall back to host autograd; read at device_resident.py:77 and :379). Set 0 to force the host loss path."
+  },
+  {
+   "name": "TT_LOSS",
+   "default": "l1_dssim",
+   "kind": "enum",
+   "category": "objective",
+   "applies": "both",
+   "summary": "Selects the training objective / loss function.",
+   "file": "server/device_resident.py",
+   "values": [
+    "l1",
+    "l2",
+    "l1_dssim"
+   ],
+   "detail": "l1 | l2 (alias mse) | l1_dssim; ttnn (device_resident.py:72) defaults to l1_dssim (3DGS objective), baremetal (baremetal_resident.py:88) to l2 (matches the x280 SSE kernel). l1_dssim with lambda_dssim<=0 collapses to l1, so set l2 for a fair path-vs-path A/B.  (default l1_dssim (ttnn); l2 (baremetal))"
+  },
+  {
+   "name": "TT_LR_DECAY",
+   "default": "0.01",
+   "kind": "float",
+   "category": "objective",
+   "applies": "both",
+   "summary": "Exponentially decay the mean learning rate to this fraction of its base over the run (>=1 disables).",
+   "file": "server/train_tt.py",
+   "values": [],
+   "detail": "Sets the end/start LR ratio for the mean parameter's exponential schedule (base LR captured at loop start). Lower for a more aggressive late-run cooldown; set >=1 to turn decay off."
+  },
+  {
+   "name": "TT_SCENE_SCALE_LR",
+   "default": "1",
+   "kind": "flag",
+   "category": "objective",
+   "applies": "both",
+   "summary": "Scale the mean learning rate by the scene's spatial extent.",
+   "file": "server/train_tt.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Recipe-gap #4; read at import as SCENE_SCALE_LR and seeded into cfg.scene_scale_lr. Enable so large/small scenes get proportionate step sizes; disable for a fixed mean LR."
+  },
+  {
+   "name": "TT_SCENE_SCALE_REF",
+   "default": "3.886028",
+   "kind": "float",
+   "category": "objective",
+   "applies": "both",
+   "summary": "Reference scene extent that maps to an LR scale factor of 1.0 (the corgi scene).",
+   "file": "server/train_tt.py",
+   "values": [],
+   "detail": "Read at import as SCENE_SCALE_REF; the scene-scale LR factor is computed relative to this baseline extent. Change only to recalibrate the LR-vs-extent normalization to a different reference scene."
+  },
+  {
+   "name": "TT_BM_PERF_BUSY",
+   "default": "0",
+   "kind": "flag",
+   "category": "overclock",
+   "applies": "baremetal",
+   "summary": "Engages the AICLK GO_BUSY governor to overclock the Tensix render clock (~800 to ~1350 MHz, the asic_fmax ceiling).",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "When 1 it calls perf_busy() during _apply_oc so the aiclk_ppm governor pins the render clock high (~1.69x), since FORCE_AICLK alone does not take at idle; opt-in because it drives the chip harder. Enable when Tensix render-wait dominates the step profile.  (source default: )"
+  },
+  {
+   "name": "TT_BM_VCORE_MV",
+   "default": "0",
+   "kind": "int",
+   "category": "overclock",
+   "applies": "baremetal",
+   "summary": "Target x280 core voltage in millivolts for the overclock, ramped in <=40 mV steps before the frequency glide (0 = leave default).",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [],
+   "detail": "Voltage leads frequency: it forces vcore up (measured max 900 mV within the firmware vdd_max clamp, no over-volt, no SPIROM edit) so the requested TT_BM_X280_MHZ is stable. Raise it alongside the MHz target; too low a voltage for the chosen frequency risks instability."
+  },
+  {
+   "name": "TT_BM_X280_MHZ",
+   "default": "0",
+   "kind": "int",
+   "category": "overclock",
+   "applies": "baremetal",
+   "summary": "Target x280 core overclock frequency in MHz, applied via PLL fbdiv after bringup (0 = leave at baseline).",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [],
+   "detail": "Non-zero values glide the PLL fbdiv up from the 1750 base (measured max 2400 MHz @ 900 mV) to speed the x280-bound bin/proj/adam; any failure best-effort reverts the PLL to 1750 so training still runs. Pair with TT_BM_VCORE_MV since voltage must lead frequency."
+  },
+  {
+   "name": "TT_POWER_CEILING",
+   "default": "240",
+   "kind": "float",
+   "category": "overclock",
+   "applies": "ttnn",
+   "summary": "Preflight power ceiling guard (watts) for the device render path.",
+   "file": "server/render_device.py",
+   "values": [],
+   "detail": "Preflight guard (W) checked before rendering on the Blackhole render path (render_device.py); lower to enforce a tighter power budget."
+  },
+  {
+   "name": "TT_BM_HARTS",
+   "default": "4",
+   "kind": "int",
+   "category": "performance",
+   "applies": "baremetal",
+   "summary": "Number of x280 harts used per stage.",
+   "file": "server/baremetal_resident.py",
+   "values": [],
+   "detail": "Sets NH, the x280 hardware threads for the bin/proj/adam stages; NH=4 is full speed but interacts with NoC pacing (TT_BM_NOCPACE) to avoid the shared-NIU wedge."
+  },
+  {
+   "name": "TT_BM_RESIDENT_VIEWS",
+   "default": "0",
+   "kind": "flag",
+   "category": "performance",
+   "applies": "baremetal",
+   "summary": "Keep per-view GT images resident in the GDDR bank to skip per-step upload.",
+   "file": "server/baremetal_resident.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "When on, each view's GT is uploaded once to a resident bank so later steps just repoint IMG_BASE (avoids the ~1.9s host gt upload); default OFF because the current GDDR bank layout can't safely hold multiple full-res views."
+  },
+  {
+   "name": "TT_BM_WCONSUME",
+   "default": "0",
+   "kind": "flag",
+   "category": "performance",
+   "applies": "baremetal",
+   "summary": "W4 stage-2 flag: the Tensix conductor detilizes and does the MACs ('consume') off the x280 hub.",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Written to x280 WCONS_A and conductor cfg[12]; moves the consume (detilize+MAC) stage from the hub to the worker to unload the x280 orchestrator. Enable when consume dominates the profile, at the cost of extra worker load."
+  },
+  {
+   "name": "TT_BM_WORKERS",
+   "default": "6",
+   "kind": "int",
+   "category": "performance",
+   "applies": "baremetal",
+   "summary": "Number of worker cores in the bare-metal produce/consume grid.",
+   "file": "server/baremetal_resident.py",
+   "values": [],
+   "detail": "Sizes the HetGridEngine worker grid (W); more workers speed produce/consume distribution but must fit the silicon grid."
+  },
+  {
+   "name": "TT_BM_WPRODUCE",
+   "default": "0",
+   "kind": "flag",
+   "category": "performance",
+   "applies": "baremetal",
+   "summary": "W4 pipeline flag: the Tensix conductor tilizes its own inputs locally ('produce') instead of the x280 hub.",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Written to the x280 WPROD_A register and conductor cfg[10]; offloading the produce (tilize) stage off the hub relieves the x280 orchestrator but adds work on the worker. Enable when the produce phase dominates the orch10/W4 profile."
+  },
+  {
+   "name": "TT_DMA_READBACK",
+   "default": "1",
+   "kind": "flag",
+   "category": "performance",
+   "applies": "host",
+   "summary": "Enables the fast bulk-DMA device-to-host readback path by disabling ttexalens 4-byte register mode.",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "When 1 (default) it sets ctx.use_4B_mode=False so each buffer is one ~9.5 GB/s DMA transfer (requires the fork tt_umd DMA .so installed); set 0 to keep the safe ~2.6 MB/s 4-byte register path if the DMA library is missing."
+  },
+  {
+   "name": "TT_FB_MAXNB",
+   "default": "64",
+   "kind": "int",
+   "values": [],
+   "category": "performance",
+   "applies": "baremetal",
+   "summary": "Max neighbors per tile for the fallback binning path (worker-L1 budget cap).",
+   "detail": "Bounds the per-core neighbor list (~256KB/core at 64, far under the ~1.2MB free worker L1). Raise for denser tiles at more L1; lower if L1 pressure shows.",
+   "file": "server/raster_blocked.py"
+  },
+  {
+   "name": "TT_INTMM_BACKWARD",
+   "default": "0",
+   "kind": "flag",
+   "values": [
+    "0",
+    "1"
+   ],
+   "category": "performance",
+   "applies": "baremetal",
+   "summary": "Use integer-matmul for the raster backward eval-Jacobian (unset/0 = SFPU).",
+   "detail": "Selects intmm for the raster backward; set by the parity harness per mode. Experimental perf lever vs the SFPU backward.",
+   "file": "tests/integration/test_intmm_live.py"
+  },
+  {
+   "name": "TT_INTMM_PROJECT",
+   "default": "0",
+   "kind": "flag",
+   "values": [
+    "0",
+    "1"
+   ],
+   "category": "performance",
+   "applies": "baremetal",
+   "summary": "Use integer-matmul for the projection fwd/bwd contractions (B + D stages).",
+   "detail": "Selects the intmm variant for the projection stages instead of SFPU. Experimental; toggle for perf/parity A/B against the default path.",
+   "file": "server/kernel_registry.py"
+  },
+  {
+   "name": "TT_INTMM_RASTER",
+   "default": "0",
+   "kind": "flag",
+   "values": [
+    "0",
+    "1"
+   ],
+   "category": "performance",
+   "applies": "baremetal",
+   "summary": "Use the integer-matmul path (vs SFPU) for the raster forward eval (Gaussian conic/exponent).",
+   "detail": "Selects the intmm kernel variant for the raster forward. Experimental perf/parity lever; compare against the default SFPU path.",
+   "file": "server/kernel_registry.py"
+  },
+  {
+   "name": "TT_MAX_POINTS",
+   "default": "1200",
+   "kind": "int",
+   "category": "performance",
+   "applies": "both",
+   "summary": "Single Gaussian-capacity knob that caps both the initial point load and densify growth (0 = unlimited).",
+   "file": "server/train_tt.py",
+   "values": [],
+   "detail": "Read at import as HOST_MAX_POINTS; subsamples the COLMAP seed and bounds densify so it can never outgrow the device buffer. Raise for higher fidelity at more compute/memory; set 0 to remove the cap."
+  },
+  {
+   "name": "TT_POSE_OPT",
+   "default": "0",
+   "kind": "flag",
+   "category": "pose",
+   "applies": "both",
+   "summary": "Seed cfg.pose_opt (per-camera pose optimization on/off) from the environment when set.",
+   "file": "server/train_tt.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Recipe-gap #1; read in _seed_cfg_from_env only if present (cast int), leaving the cfg/TOML default (pose-opt OFF) untouched otherwise. The field stays live-editable from the dashboard after seeding; set 1 to enable pose refinement.  (source default: )"
+  },
+  {
+   "name": "TT_POSE_OPT_FROM",
+   "default": "",
+   "kind": "int",
+   "category": "pose",
+   "applies": "both",
+   "summary": "Seed cfg.pose_opt_from (the step at which pose optimization begins) from the environment when set.",
+   "file": "server/train_tt.py",
+   "values": [],
+   "detail": "Read in _seed_cfg_from_env only if present (cast int); defaults to 0 in _sync_pose. Raise to delay pose refinement until geometry settles; 0 optimizes poses from the start."
+  },
+  {
+   "name": "TT_POSE_OPT_LR",
+   "default": "",
+   "kind": "float",
+   "category": "pose",
+   "applies": "both",
+   "summary": "Seed cfg.pose_opt_lr (learning rate of the per-camera PoseOptimizer) from the environment when set.",
+   "file": "server/train_tt.py",
+   "values": [],
+   "detail": "Read in _seed_cfg_from_env only if present (cast float); the PoseOptimizer defaults to 1e-3 when the cfg field is unset. Raise for faster pose correction (risking instability); lower for gentler refinement."
+  },
+  {
+   "name": "TT_POSE_OPT_REG",
+   "default": "",
+   "kind": "float",
+   "category": "pose",
+   "applies": "both",
+   "summary": "Seed cfg.pose_opt_reg (regularization weight of the pose optimizer) from the environment when set.",
+   "file": "server/train_tt.py",
+   "values": [],
+   "detail": "Read in _seed_cfg_from_env only if present (cast float); defaults to 1e-4/0.0 in _sync_pose when unset. Increase to keep pose corrections small/anchored; decrease to allow larger camera adjustments."
+  },
+  {
+   "name": "TT_AA",
+   "default": "1",
+   "kind": "flag",
+   "category": "rendering",
+   "applies": "both",
+   "summary": "Mip-Splatting anti-alias opacity compensation that shrinks sub-pixel splats.",
+   "file": "server/train_tt.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Recipe-gap #3; read at import as AA_ON, passed to host render(aa=...) and seeded into cfg.aa. Keep on to reduce aliasing on tiny splats; TT_FAIR forces 0 to align paths."
+  },
+  {
+   "name": "TT_BM_BINCAP",
+   "default": "8",
+   "kind": "int",
+   "category": "rendering",
+   "applies": "baremetal",
+   "summary": "Maximum per-splat half-span in tiles used by the on-device binning to clamp degenerate (oversized) Gaussians.",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [],
+   "detail": "Written to x280 BINCAP_A; a small cap clamps huge/degenerate splats so one Gaussian cannot flood every tile (clamp count reported as ncap), while a large value effectively disables the clamp. Lower it if degenerate splats blow up bin/render time; raise it if legitimately large splats are being clipped."
+  },
+  {
+   "name": "TT_DEVICE_BINSORT",
+   "default": "0",
+   "kind": "flag",
+   "category": "rendering",
+   "applies": "ttnn",
+   "summary": "Use the on-device counting bin/sort instead of the host bin_and_sort.",
+   "file": "server/device_resident.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Experimental S5 path that runs tile binning/depth-sort on device (device_binsort.py) rather than host; default off. Enable to offload binning but it is a separate code path to validate."
+  },
+  {
+   "name": "TT_FB_STAGE",
+   "default": "s4",
+   "kind": "enum",
+   "category": "rendering",
+   "applies": "ttnn",
+   "summary": "Selects the fused-backward raster kernel stage variant.",
+   "file": "server/device_resident.py",
+   "values": [
+    "base",
+    "s2",
+    "s3",
+    "s4"
+   ],
+   "detail": "Chooses the fused_backward_grid kernel variant; s4 re-fuses the spatial reduce onto the idle matrix engine (-448KB L1, faster) and is the default (read at device_resident.py:229 and device_raster.py:138). Change only to A/B kernel variants."
+  },
+  {
+   "name": "TT_PROJ_FUSED",
+   "default": "0",
+   "kind": "flag",
+   "category": "rendering",
+   "applies": "ttnn",
+   "summary": "Use the fused codegen'd color/opacity backward kernel.",
+   "file": "server/device_project_backward.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "When '1', routes the opacity + SH-color backward through the fused codegen kernel (proj_fused.color_backward_fused) instead of the unfused path; experimental step-2 kernel, default off."
+  },
+  {
+   "name": "TT_SIZE",
+   "default": "96",
+   "kind": "int",
+   "category": "rendering",
+   "applies": "both",
+   "summary": "Training/render image resolution in pixels (HOST_SIZE) used by the host loop and device-resident status.",
+   "file": "server/train_tt.py",
+   "values": [],
+   "detail": "Sets the per-view render budget and is recorded in meta.json and the device-resident '@ Npx' banner. Larger is sharper but slower per step; lower it to speed up training."
+  },
+  {
+   "name": "TT_BM_AUTORECOVER",
+   "default": "1",
+   "kind": "flag",
+   "category": "stability",
+   "applies": "baremetal",
+   "summary": "Auto-recover the bare-metal het backend from a NoC/DMA wedge by rolling back to the last host snapshot.",
+   "file": "server/train_tt.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Read as == '1' AND gated on trainer.recover_from_wedge (bare-metal only); on a wedge it resets the card and rebuilds from the last RAM snapshot. Disable (0) to let wedges abort the run instead of recovering."
+  },
+  {
+   "name": "TT_BM_HOLD_POWER",
+   "default": "0",
+   "kind": "flag",
+   "category": "stability",
+   "applies": "baremetal",
+   "summary": "Holds the MRISC|L2CPU|TENSIX power-domain flags on the run's fd so the L2CPU NoC-NIU cannot idle clock-gate.",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Default '0' (opt-in) candidate fix for the reproducible het tile hang where the L2CPU NIU clock-gates in idle windows and the racy gate-exit wedges the tile. Enable only for a deliberate, watched test; it was defaulted off after a host-freeze incident and needs tt-smi -r 0 / power-cycle on standby."
+  },
+  {
+   "name": "TT_BM_MAX_RECOVERIES",
+   "default": "40",
+   "kind": "int",
+   "category": "stability",
+   "applies": "baremetal",
+   "summary": "Maximum number of wedge auto-recoveries before giving up on the bare-metal run.",
+   "file": "server/train_tt.py",
+   "values": [],
+   "detail": "Caps retries so endless card resets don't grind the board into a hard hang. Raise to tolerate more transient wedges; lower to bail out sooner on a persistently unstable board."
+  },
+  {
+   "name": "TT_BM_NOCPACE",
+   "default": "0",
+   "kind": "int",
+   "category": "stability",
+   "applies": "baremetal",
+   "summary": "During proj/adam, drain the NoC store buffer every N Gaussians per hart (0 = off) to avoid the 4-hart concurrent-GDDR NIU wedge.",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [],
+   "detail": "Written to x280 NOCPACE_A; pacing caps the 4-hart NIU flood that otherwise wedges the tile, at the cost of throughput from the periodic drains. Set a nonzero N only if you hit the concurrent-GDDR hang; 0 leaves pacing off for max speed."
+  },
+  {
+   "name": "TT_BM_RECOVER_EVERY",
+   "default": "50",
+   "kind": "int",
+   "category": "stability",
+   "applies": "baremetal",
+   "summary": "Snapshot params to host RAM every N steps, bounding the steps lost on a bare-metal wedge recovery.",
+   "file": "server/train_tt.py",
+   "values": [],
+   "detail": "Read via max(1, int(...)); a wedged card can't be read, so recovery rolls back to the most recent snapshot. Lower for less lost work per wedge at more snapshot overhead; raise to snapshot less often."
+  },
+  {
+   "name": "TT_BM_WDOG",
+   "default": "1",
+   "kind": "flag",
+   "category": "stability",
+   "applies": "baremetal",
+   "summary": "Enables the het-barrier watchdog that aborts a barrier when a worker hart's heartbeat freezes, instead of the legacy 40M-cycle spin.",
+   "file": "src/bhtop/het/grid_engine.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Written to x280 WDOG_EN and also gates the host-side WERR check that raises loudly on a frozen/wedged hart mid-command; with it off the barrier falls back to a long fixed spin that can hang silently. Leave on (default) unless reproducing the legacy behavior."
+  },
+  {
+   "name": "TT_DI_MAX",
+   "default": "1e7",
+   "kind": "float",
+   "category": "stability",
+   "applies": "ttnn",
+   "summary": "Clamp on 1/det before squaring in the projection backward.",
+   "file": "server/device_project_backward.py",
+   "values": [],
+   "detail": "Bounds 1/det to this max before it is squared, killing di^2*cov^2 fp32 overflow (inf) in project_backward; lower to be more conservative against overflow."
+  },
+  {
+   "name": "TT_GRAD_CLIP",
+   "default": "10.0",
+   "kind": "float",
+   "category": "stability",
+   "applies": "ttnn",
+   "summary": "Clips 2D screen-space gradient magnitude before the Stage-D backward.",
+   "file": "server/device_resident.py",
+   "values": [],
+   "detail": "Bounds the 2D grads as an anti-divergence guard before project-backward; 0 disables clipping, lower values tame exploding position grads at the cost of biasing large legitimate updates."
+  },
+  {
+   "name": "TT_NEAR_FRAC",
+   "default": "0.05",
+   "kind": "float",
+   "category": "stability",
+   "applies": "ttnn",
+   "summary": "Near-plane cull threshold as a fraction of the median scene depth.",
+   "file": "server/device_resident.py",
+   "values": [],
+   "detail": "Culls any Gaussian closer than near_frac x median scene depth so near splats can't blow their mean to +/-inf and NaN the loss; larger values cull more aggressively (safer but may drop valid near geometry)."
+  },
+  {
+   "name": "TT_PROJ_GCLAMP",
+   "default": "1e4",
+   "kind": "float",
+   "category": "stability",
+   "applies": "ttnn",
+   "summary": "Bound on the assembled 3D gradients in the projection backward.",
+   "file": "server/device_project_backward.py",
+   "values": [],
+   "detail": "Clamps the assembled 3D grads to this magnitude so inf becomes finite before Adam; part of the anti-NaN projection floors."
+  },
+  {
+   "name": "TT_PROJ_SANITIZE",
+   "default": "1",
+   "kind": "flag",
+   "category": "stability",
+   "applies": "ttnn",
+   "summary": "Toggles source-side numeric floors inside project_backward.",
+   "file": "server/device_resident.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Anti-NaN guard #1: applies source-side floors in project_backward; default ON. Disable only to reproduce the un-sanitized numeric behavior for debugging."
+  },
+  {
+   "name": "TT_QNORM_EPS",
+   "default": "1e-6",
+   "kind": "float",
+   "category": "stability",
+   "applies": "ttnn",
+   "summary": "Floor on |quat| before the reciprocal in the quaternion backward.",
+   "file": "server/device_project_backward.py",
+   "values": [],
+   "detail": "Prevents a zero/near-zero child quaternion from producing inf when normalized (1/|q|); raise if zero-quat children still overflow."
+  },
+  {
+   "name": "TT_SCALE_BAND",
+   "default": "4.0",
+   "kind": "float",
+   "category": "stability",
+   "applies": "ttnn",
+   "summary": "Half-width (in log-scale) of the scene-relative scale clamp band.",
+   "file": "server/device_resident.py",
+   "values": [],
+   "detail": "Keeps every Gaussian log-scale within [median-band, median+band] each step (also the split floor) to stop sub-pixel splats from producing exploding conic/position grads; e^4~=55x each way, 0 disables the band."
+  },
+  {
+   "name": "TT_SKIP_PATIENCE",
+   "default": "16",
+   "kind": "int",
+   "category": "stability",
+   "applies": "ttnn",
+   "summary": "Max consecutive non-finite (skipped) steps before giving up.",
+   "file": "server/device_resident.py",
+   "values": [],
+   "detail": "Counts consecutive skipped steps and aborts after this many in a row; raise to tolerate longer bad stretches, lower to fail fast. Only meaningful when TT_SKIP_STEP is on."
+  },
+  {
+   "name": "TT_SKIP_STEP",
+   "default": "1",
+   "kind": "flag",
+   "category": "stability",
+   "applies": "ttnn",
+   "summary": "Skip a step on non-finite loss instead of aborting the run.",
+   "file": "server/device_resident.py",
+   "values": [
+    "0",
+    "1"
+   ],
+   "detail": "Anti-NaN guard #3: on a non-finite loss the step is skipped (params untouched) rather than crashing; default ON. Works with TT_SKIP_PATIENCE which bounds consecutive skips."
+  }
+ ]
+}

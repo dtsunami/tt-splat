@@ -65,17 +65,24 @@ class DeviceResidentTrainer:
         self.skip_on_nan = os.environ.get("TT_SKIP_STEP", "1") == "1"        # #3: skip a step on non-finite loss, don't abort (default ON)
         self._skips = 0                            # consecutive skipped (non-finite) steps — patience counter
         self.skip_patience = int(os.environ.get("TT_SKIP_PATIENCE", "16"))   # give up after this many in a row
+        # Configurable training loss — TT_LOSS = l1 | l2 (aka mse) | l1_dssim  (default l1_dssim, the 3DGS
+        # objective). Set 'l2' to MATCH the bare-metal x280 SSE objective for a fair path-vs-path A/B.
+        # Hot-swappable at runtime via set_loss() (dashboard control / MCP).
+        from loss import _norm_loss_type
+        self.loss_type = _norm_loss_type(os.environ.get("TT_LOSS", "l1_dssim"), self.lambda_dssim)
         # Device D-SSIM loss — runs the L1+D-SSIM loss & dL/dimage on the Blackhole (matmul-blur), killing the
-        # ~300-420ms/step host SSIM at high res. On unless TT_DSSIM_DEVICE=0; masked frames / lambda_dssim<=0
-        # fall back to the host autograd path transparently. See dssim_device.py.
+        # ~300-420ms/step host SSIM at high res. Only relevant for loss_type 'l1_dssim'. On unless
+        # TT_DSSIM_DEVICE=0; masked frames fall back to the host autograd path transparently. See dssim_device.py.
         self.dssim_dev = None
-        if self.lambda_dssim > 0 and int(os.environ.get("TT_DSSIM_DEVICE", "1")):
+        if self.loss_type == "l1_dssim" and self.lambda_dssim > 0 and int(os.environ.get("TT_DSSIM_DEVICE", "1")):
             try:
                 from dssim_device import DeviceDSSIM
                 self.dssim_dev = DeviceDSSIM(dev)
                 print("  [resident] device D-SSIM loss ON (matmul-blur; TT_DSSIM_DEVICE=0 to use host)")
             except Exception as exc:
                 print(f"  [resident] device D-SSIM unavailable ({type(exc).__name__}: {exc}); host loss path")
+        print(f"  [resident] training loss: {self.loss_type}"
+              + (f" (lambda_dssim={self.lambda_dssim})" if self.loss_type == "l1_dssim" else ""))
         self.last_screen = None                    # last step's per-Gaussian (u,v,zc,du,dv,valid) for pose-opt
         init = {k: P[k].detach().clone() for k in ("mean", "scale", "quat", "op", "sh")}
         self.K = init["sh"].shape[1]
@@ -185,14 +192,15 @@ class DeviceResidentTrainer:
                                           colv, Wp, Hp, want_T=True)
             img = np.clip(np.stack(chans, axis=-1)[:H, :W, :], 0.0, 1.0)
             _sync(dev); t3 = time.perf_counter(); self.timings["raster"] += t3 - t2
-            # ===== loss (L1 + D-SSIM) + dL/dimage — ON DEVICE (matmul-blur SSIM) when enabled & unmasked =====
+            # ===== loss (configurable: l1 | l2 | l1_dssim) + dL/dimage. Device matmul-blur SSIM only for the
+            # l1_dssim case when enabled & unmasked; l1/l2 use the cheap host autograd path (no SSIM blur). =====
             mk = (mask.detach().cpu().numpy() if torch.is_tensor(mask) else np.asarray(mask)) \
                 if mask is not None else None
-            if self.dssim_dev is not None and mk is None:        # device SSIM (no host autograd; ~2.6x faster @1600px)
+            if self.dssim_dev is not None and mk is None:        # device SSIM (l1_dssim; no host autograd; ~2.6x faster @1600px)
                 loss, gi = self.dssim_dev.loss_grad(img, gt, self.lambda_dssim)
-            else:                                                # host autograd path (always; + masked frames)
+            else:                                                # host autograd path (l1/l2, masked frames, or dssim-off)
                 from loss import dloss_dimage
-                loss, gi = dloss_dimage(img, gt, mk, self.lambda_dssim)
+                loss, gi = dloss_dimage(img, gt, mk, self.lambda_dssim, self.loss_type)
             gp = np.zeros((Hp, Wp, 3), np.float64); gp[:H, :W, :] = gi
             t4 = time.perf_counter(); self.timings["loss"] += t4 - t3
 
@@ -355,6 +363,31 @@ class DeviceResidentTrainer:
 
     def set_lr(self, factor):
         self.adam.scale_lr(factor)
+
+    def set_loss(self, loss_type=None, lambda_dssim=None):
+        """Hot-swap the training objective MID-RUN (dashboard control / MCP) — no restart.
+        loss_type in {l1, l2/mse, l1_dssim}; lambda_dssim updates the D-SSIM weight (l1_dssim only).
+        Brings the device D-SSIM matmul-blur engine up/down to match the new objective. Returns the
+        active {loss_type, lambda_dssim}. This is the first fully-live objective knob — the template for
+        human-in-the-loop steering (short-term: A/B without restart; long-term: interactive/gamified)."""
+        from loss import _norm_loss_type
+        if lambda_dssim is not None:
+            self.lambda_dssim = float(lambda_dssim)
+        if loss_type is not None:
+            self.loss_type = _norm_loss_type(loss_type, self.lambda_dssim)
+        want_dev = (self.loss_type == "l1_dssim" and self.lambda_dssim > 0
+                    and int(os.environ.get("TT_DSSIM_DEVICE", "1")))
+        if want_dev and self.dssim_dev is None:
+            try:
+                from dssim_device import DeviceDSSIM
+                self.dssim_dev = DeviceDSSIM(self.dev)
+            except Exception as exc:
+                print(f"  [resident] device D-SSIM unavailable ({type(exc).__name__}: {exc}); host loss path")
+        elif not want_dev:
+            self.dssim_dev = None                     # tear down: l1/l2 use the cheap host autograd path
+        print(f"  [resident] loss -> {self.loss_type}"
+              + (f" (lambda_dssim={self.lambda_dssim})" if self.loss_type == "l1_dssim" else ""), flush=True)
+        return {"loss_type": self.loss_type, "lambda_dssim": self.lambda_dssim}
 
     def densify(self, grad_threshold=0.0, n_max=100000):
         """Clone/split/prune the resident Gaussians from the accumulated screen-space positional grad,

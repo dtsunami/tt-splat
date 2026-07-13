@@ -81,6 +81,11 @@ class BareMetalResidentTrainer:
         self.lambda_dssim = float(lambda_dssim or 0.0)
         self.sh_interval = int(sh_interval)
         self.aa = bool(aa)
+        # Configurable objective — TT_LOSS = l2 (baked SSE default) | l1 (on-device sign seed) | l1_dssim.
+        # Phase 1 runs L1/L2 fully on-device; l1_dssim's non-local D-SSIM term is Phase 2 (host, 1-step-lagged),
+        # so it clamps to L1 here. Reporting (host mse/l1/psnr in train_tt) is objective-agnostic either way.
+        from loss import _norm_loss_type
+        self.loss_type = self._bm_loss(_norm_loss_type(os.environ.get("TT_LOSS", "l2"), self.lambda_dssim))
         # contract attribute surface (anti-NaN / dashboard / pose-opt)
         self.scale_lo = None
         self.proj_sanitize = False
@@ -108,6 +113,32 @@ class BareMetalResidentTrainer:
         self._NH = int(os.environ.get("TT_BM_HARTS", "4"))
         print(f"BareMetalResidentTrainer (grid): N={self.N}, W={self._W} workers, NH={self._NH} x280 harts — "
               f"engine boots on first step (sized to the target). Params resident in GDDR.")
+
+    # het loss_mode word: 0=L2 (C-gt), 1=L1 (sign(C-gt)), 2=l1_dssim (Phase 2). Must match resident_train_perf.cpp.
+    _LOSS_MODE = {"l2": 0, "l1": 1, "l1_dssim": 2}
+
+    @staticmethod
+    def _bm_loss(lt):
+        """Clamp to what the bare-metal device optimizes today (Phase 1: L1/L2 on-device; l1_dssim's D-SSIM
+        term is the Phase-2 host add-on, so it runs as L1 for now — meta records the effective 'l1')."""
+        if lt == "l1_dssim":
+            print("  [bare-metal] l1_dssim: device runs the L1 part now (D-SSIM term is Phase 2) -> objective = l1", flush=True)
+            return "l1"
+        return lt
+
+    def set_loss(self, loss_type=None, lambda_dssim=None):
+        """Hot-swap the objective live (mirrors device_resident.set_loss). Maps loss_type -> the device
+        loss_mode word on the resident workers; the kernel picks it up next ring. Host reporting is unaffected."""
+        from loss import _norm_loss_type
+        if lambda_dssim is not None:
+            self.lambda_dssim = float(lambda_dssim)
+        if loss_type is not None:
+            self.loss_type = self._bm_loss(_norm_loss_type(loss_type, self.lambda_dssim))
+        mode = self._LOSS_MODE[self.loss_type]
+        if self._engine is not None:
+            self._engine.set_loss(mode)
+        print(f"  [bare-metal] loss -> {self.loss_type} (mode {mode})", flush=True)
+        return {"loss_type": self.loss_type, "lambda_dssim": self.lambda_dssim}
 
     # ---- tt-splat P dict <-> het [N,14] (mean, scale_log, quat wxyz, opacity[0,1], color[0,1]) --------
     def _P_to_14(self, P):
@@ -143,12 +174,15 @@ class BareMetalResidentTrainer:
         # (proj/adam unchanged — the drain overlaps the already NoC-bound loop). 0 => off (reproduces the wedge).
         os.environ.setdefault("TT_BM_NOCPACE", "1")
         os.environ.setdefault("TT_BM_PERF_BUSY", "1")   # AICLK OC: GO_BUSY -> aiclk 800->1350 (render ~870->~500ms, 1.69x). 0=off
+        os.environ["TT_BM_LOSS_MODE"] = str(self._LOSS_MODE[self.loss_type])   # boot-init the seam word to our objective
         from bhtop.het.grid_engine import HetGridEngine
         h, w = self._gt_hw(gt)
         self._imgh = max(16, int(round(h / 16.0)) * 16)          # nearest 16 (don't crop the scene)
         self._imgw = max(16, int(round(w / 16.0)) * 16)
         self._engine = HetGridEngine(self.N, self._imgw, self._imgh, W=self._W, NH=self._NH)
         self._engine.set_params(self._P14)
+        self._engine.set_loss(self._LOSS_MODE[self.loss_type])   # explicit post-boot write (survives env races)
+        print(f"  [bare-metal] training objective: {self.loss_type} (loss_mode {self._LOSS_MODE[self.loss_type]})")
         print(f"[bare-metal grid] engine up: {self.N} Gaussians, {self._imgw}x{self._imgh} "
               f"({self._engine.ntx}x{self._engine.nty} tiles), {self._engine.W} workers, NH={self._NH}, "
               f"nocpace={getattr(self._engine, 'nocpace', '?')}, autorecover={os.environ.get('TT_BM_AUTORECOVER','1')}")
@@ -196,7 +230,7 @@ class BareMetalResidentTrainer:
         self.step_log = [{**stage, "tiles": int(ntiles), "sse": float(loss)}]
         # The dashboard preview re-renders all N Gaussians on the HOST — skip it on non-refresh steps (train_tt
         # sets want_preview only when it'll actually push an image); return the last one so the contract holds.
-        t_prev = 0.0
+        t_prev = 0.0; _fresh = False
         if not self.want_preview and self._last_img is not None:
             img = self._last_img
         else:
@@ -206,7 +240,7 @@ class BareMetalResidentTrainer:
                 ys = (np.arange(gh) * img.shape[0] / gh).astype(int)
                 xs = (np.arange(gw) * img.shape[1] / gw).astype(int)
                 img = img[np.ix_(ys, xs)]
-            self._last_img = img; t_prev = _c() - _tp
+            self._last_img = img; t_prev = _c() - _tp; _fresh = True
         # TRUE per-phase breakdown (TT_BM_PHASE=1) — unambiguous, so we stop guessing where the step goes. The
         # dashboard "host" bar lumps the on-DEVICE bin (o_bin) with host glue; this splits every phase out.
         if os.environ.get("TT_BM_PHASE") == "1":
@@ -216,6 +250,13 @@ class BareMetalResidentTrainer:
                   f"proj {g('proj'):5.0f} + orch10 {g('orch10'):6.0f}[bin {g('o_bin'):5.0f} prod {g('o_prod'):5.0f} "
                   f"rend {g('o_rend'):5.0f} cons {g('o_cons'):5.0f}] + adam {g('adam'):5.0f} + "
                   f"screen {t_screen*1e3:4.0f} + preview {t_prev*1e3:5.0f}", flush=True)
+        # For non-L2 objectives the device SSE (Σ sign(r)² ≈ pixel count) isn't the loss, and the conductor
+        # flushes NaN→0 so it can't signal divergence. When we rendered a FRESH preview, report the HOST
+        # objective instead so the loss curve is meaningful AND train_tt's finite-guard sees a diverged render.
+        if self.loss_type != "l2" and _fresh:
+            _gtn = _np(gt)
+            if _gtn.shape == img.shape:
+                mse = float(np.abs(img - _gtn).mean())   # L1 (the device objective; l1_dssim's D-SSIM term is Phase 2)
         return mse, img
 
     def _cam16(self, cam):

@@ -1,5 +1,17 @@
-# ttgs default configuration
-# Override any value by passing a TOML file:  ttgs <cmd> --config my.toml
+# ttgs default configuration — the STRUCTURAL / pipeline defaults (sections, schedules, LRs).
+#
+# CONFIG PRECEDENCE (highest wins), so you always know where a value comes from:
+#   1. dashboard live edits (run bar / Edit modal) — per-run, in-memory
+#   2. .env  TT_* vars  (see .env.example)         — per-run overrides for the training knobs
+#   3. --config my.toml                            — a project TOML merged over these defaults
+#   4. THIS FILE (config/defaults.toml)            — the baked defaults
+#
+# Rule of thumb: per-run TRAINING knobs (resolution, densify, loss, SH warmup, LR decay, pose-opt…)
+# are meant to be set in .env / runargs, and those OVERRIDE the matching values here. This file owns the
+# STRUCTURAL defaults that rarely change per run (pipeline stages, densify schedule, Adam base LRs). The
+# 🧪 DOE page (/doe) is the front-end that builds the .env/runarg line. Overlaps to know about:
+#   TT_SIZE ⇄ train.resolution · TT_CKPT_EVERY ⇄ train.save_every · TT_DENSIFY ⇄ train.densify_* · TT_LOSS (env-only)
+# Override any value with a TOML file:  ttgs <cmd> --config my.toml
 
 [extract]
 # Target frames-per-second to sample from video.
@@ -64,7 +76,8 @@ densify_grad_threshold = 0.0
 opacity_reset_every = 3_000
 # Save per-camera render snapshots every N steps (0 = disabled).
 # Creates snapshots/{camera}/step_{N}.png — stitch into video with ffmpeg.
-snapshot_every = 500
+# 25 suits short experiment runs (dense compare/replay filmstrips); raise for 30k-step runs to bound disk.
+snapshot_every = 25
 
 [export]
 # Output format: "splat" (antimatter15 binary) or "ply" (raw Gaussians).

@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ttgs — replay</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/static/base.css">
+  <style>
+    #rp { padding: 12px 16px; display: flex; flex-direction: column; gap: 12px; }
+    .rp-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    select, button.tgl { background: #1a1a1a; color: #ddd; border: 1px solid #333; border-radius: 4px;
+                         padding: 4px 10px; font: inherit; }
+    button.tgl.on { background: #2563eb; border-color: #2563eb; color: #fff; }
+    .frames { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+    .frames figure { margin: 0; }
+    .frames figcaption { font-size: 12px; color: #999; margin-bottom: 3px; }
+    .frames img { width: 100%; background: #0a0a0a; border: 1px solid #222; object-fit: contain; min-height: 200px; }
+    #metrics { font: 13px monospace; color: #cbd5e1; }
+    #metrics b { color: #38bdf8; }
+    .muted { color: #777; font-size: 12px; }
+    input[type=range] { flex: 1; }
+  </style>
+</head>
+<body>
+
+<div class="topbar">
+  <a href="/"><b>ttgs</b></a> <span class="sep">|</span>
+  <a href="/images">images</a> <span class="sep">|</span>
+  <a href="/training">training</a> <span class="sep">|</span>
+  <a href="/pose">🎮 pose</a> <span class="sep">|</span>
+  <a href="/densify">🌱 densify</a> <span class="sep">|</span>
+  <a href="/compare">🆚 compare</a> <span class="sep">|</span>
+  <b>⏮️ replay</b> <span class="sep">|</span>
+  <a href="/doe">🧪 DOE</a>
+  <span class="spacer"></span>
+</div>
+
+<div id="rp">
+  <div class="rp-row">
+    <span class="muted">run</span> <select id="selRun"></select>
+    <span class="muted">cam</span> <select id="selCam"></select>
+    <button class="tgl" id="playBtn">▶ play</button>
+    <span class="muted">speed</span>
+    <button class="tgl" data-fps="4">4/s</button>
+    <button class="tgl on" data-fps="8">8/s</button>
+    <button class="tgl" data-fps="16">16/s</button>
+  </div>
+  <div class="rp-row">
+    <span class="muted" id="stepLabel">step —</span>
+    <input type="range" id="slider" min="0" max="0" value="0">
+  </div>
+  <div id="metrics" class="muted">select a run with snapshots…</div>
+  <div class="frames">
+    <figure><figcaption>render</figcaption><img id="imR"></figure>
+    <figure><figcaption>ground truth</figcaption><img id="imG"></figure>
+    <figure><figcaption>diff heatmap</figcaption><img id="imD"></figure>
+  </div>
+  <div class="muted">Replay reads <code>&lt;run&gt;/snapshots/&lt;cam&gt;/</code> — needs SNAPSHOT&gt;0 during training.</div>
+</div>
+
+<script>
+let STEPS = [], TELE = {}, FPS = 8, timer = null;
+const j = async (u) => { const r = await fetch(u); return r.ok ? r.json() : null; };
+const run = () => document.getElementById('selRun').value;
+const cam = () => document.getElementById('selCam').value;
+
+async function loadRuns() {
+  const r = await j('/runs'); const runs = (r && r.runs || []).filter(x => x.snapshot_cams.length);
+  const el = document.getElementById('selRun');
+  el.innerHTML = runs.map(x => `<option>${x.name}</option>`).join('') || '<option disabled>no runs with snapshots</option>';
+  if (runs.length) loadRun();
+}
+async function loadRun() {
+  const snaps = (await j('/run/' + encodeURIComponent(run()) + '/snapshots')) || { cams: {} };
+  const cams = Object.keys(snaps.cams || {});
+  document.getElementById('selCam').innerHTML = cams.map(c => `<option>${c}</option>`).join('');
+  document.getElementById('selCam')._snaps = snaps.cams;
+  // telemetry indexed by step for the metric overlay
+  const t = (await j('/run/' + encodeURIComponent(run()) + '/telemetry')) || { points: [] };
+  TELE = {}; for (const p of t.points) TELE[p.step] = p;
+  loadCam();
+}
+function loadCam() {
+  const snaps = document.getElementById('selCam')._snaps || {};
+  STEPS = (snaps[cam()] || []).slice().sort((a, b) => a - b);
+  const sl = document.getElementById('slider'); sl.max = Math.max(0, STEPS.length - 1); sl.value = 0;
+  show();
+}
+function nearestTele(step) {
+  if (TELE[step]) return TELE[step];
+  let best = null, bd = Infinity;
+  for (const k in TELE) { const d = Math.abs(+k - step); if (d < bd) { bd = d; best = TELE[k]; } }
+  return best;
+}
+function show() {
+  if (!STEPS.length) { document.getElementById('metrics').textContent = 'no snapshots for this cam'; return; }
+  const i = +document.getElementById('slider').value, step = STEPS[i];
+  document.getElementById('stepLabel').textContent = 'step ' + step + '  (' + (i + 1) + '/' + STEPS.length + ')';
+  const base = '/run/' + encodeURIComponent(run()) + '/frame?cam=' + encodeURIComponent(cam()) + '&step=' + step;
+  document.getElementById('imR').src = base + '&kind=render';
+  document.getElementById('imG').src = base + '&kind=gt';
+  document.getElementById('imD').src = base + '&kind=diff';
+  const p = nearestTele(step);
+  document.getElementById('metrics').innerHTML = p
+    ? `PSNR <b>${p.psnr != null ? (+p.psnr).toFixed(2) : '—'} dB</b>   loss <b>${p.loss != null ? (+p.loss).toFixed(4) : '—'}</b>`
+      + `   L1 <b>${p.l1 != null ? (+p.l1).toFixed(4) : '—'}</b>   N <b>${p.n_gaussians != null ? (+p.n_gaussians).toLocaleString() : '—'}</b>`
+    : '(no telemetry at this step)';
+}
+function togglePlay() {
+  const b = document.getElementById('playBtn');
+  if (timer) { clearInterval(timer); timer = null; b.textContent = '▶ play'; b.classList.remove('on'); return; }
+  b.textContent = '⏸ pause'; b.classList.add('on');
+  timer = setInterval(() => {
+    const sl = document.getElementById('slider'); let v = +sl.value + 1;
+    if (v > +sl.max) v = 0; sl.value = v; show();
+  }, 1000 / FPS);
+}
+document.getElementById('selRun').onchange = loadRun;
+document.getElementById('selCam').onchange = loadCam;
+document.getElementById('slider').oninput = show;
+document.getElementById('playBtn').onclick = togglePlay;
+document.querySelectorAll('button.tgl[data-fps]').forEach(b => b.onclick = () => {
+  document.querySelectorAll('button.tgl[data-fps]').forEach(x => x.classList.remove('on'));
+  b.classList.add('on'); FPS = +b.dataset.fps; if (timer) { togglePlay(); togglePlay(); }
+});
+loadRuns();
+</script>
+</body>
+</html>

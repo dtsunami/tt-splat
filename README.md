@@ -65,19 +65,25 @@ training dashboard (the `ttgs` CLI). Jump to [Install](#install) · [Quickstart]
 
 ## Install
 
-tt-splat installs into the **tt-metal `python_env`** venv — the one built by tt-metal's `./create_venv.sh`,
-which already has `torch` + `ttnn` (and everything else the Blackhole path needs, so this installs nothing
-extra and never touches the tt-metal torch build). The venv uses **`uv pip`**:
+tt-splat installs into the **shared `~/.ttvenv`** — the single env the whole Blackhole stack uses
+(built in [`tt-baremetal/INSTALL.md`](https://github.com/dtsunami/tt-baremetal)). It already has `torch`
++ `ttnn` from tt-metal, so this adds only light deps and never rebuilds ttnn. Plain `pip`, editable:
 
 ```bash
 git clone https://github.com/dtsunami/tt-splat.git ~/tt-splat
 cd ~/tt-splat
-VIRTUAL_ENV=~/tt-metal/python_env uv pip install -e .   # registers the `ttgs` CLI
-cp .env.example .env                                    # then edit TT_METAL_HOME etc.
+source ~/.ttvenv/bin/activate
+pip install -e .                    # registers the `ttgs` CLI
+pip install -e ~/tt-umd             # re-assert the D2H umd fork (tt-splat deps can pull stock tt-umd)
+cp .env.example .env                # then edit TT_METAL_HOME etc.
 ```
 
-The `ttgs` command lands at `~/tt-metal/python_env/bin/ttgs`. Put that dir on `PATH`, or prefix it explicitly
-(`~/tt-metal/python_env/bin/ttgs …`). All examples below assume `ttgs` is on `PATH`.
+The `ttgs` command lands at `~/.ttvenv/bin/ttgs` — activate `~/.ttvenv` (or put its `bin/` on `PATH`).
+All examples below assume `ttgs` is on `PATH`.
+
+> ⚠️ **Keep D2H alive:** the second line matters — if any dependency pulls the stock `tt-umd` wheel it
+> silently drops device DMA from ~9.5 GB/s to ~2.6 MB/s. Re-run `pip install -e ~/tt-umd` (or
+> `tt-baremetal/scripts/reassert-umd.sh`) after any install that touches tt-umd. See INSTALL.md §8/§10.
 
 > The optional host gsplat reference path (`ttgs train`/`run`) + viser viewer (`ttgs view`) need extra deps:
 > `VIRTUAL_ENV=~/tt-metal/python_env uv pip install -e '.[reference]'`. **Not needed for `ttgs blackhole`** —
@@ -120,6 +126,28 @@ ttgs sfm work/scene/frames --output work/scene        # frames → COLMAP poses 
 ttgs blackhole work/scene
 ```
 
+### Get a benchmark dataset (Mip-NeRF 360)
+
+`ttgs` trains from **COLMAP datasets** — a directory containing `images/` and `sparse/` (COLMAP poses).
+The `work/nerf_data/<scene>` paths used throughout this README are **Mip-NeRF 360** scenes (that's where
+`stump`, `garden`, `bicycle`, … come from). `work/` is **not committed**, so re-fetch it after a wipe:
+
+```bash
+cd ~/tt-splat
+mkdir -p work/nerf_data
+# 7 real scenes: bicycle bonsai counter garden kitchen room stump   (~12 GB zip)
+wget wget http://storage.googleapis.com/gresearch/refraw360/360_v2.zip
+unzip -q 360_v2.zip -d work/nerf_data && rm 360_v2.zip
+ls work/nerf_data          # -> bicycle  bonsai  counter  garden  kitchen  room  stump
+                           #    each scene has images/ + sparse/  (ready for ttgs)
+
+ttgs blackhole work/nerf_data/stump --output work/stump_out    # → http://localhost:7860/training
+```
+
+> Extra scenes (`flowers`, `treehill`) are in `360_extra_v2.zip` at the same URL path. Any COLMAP
+> dataset works — or make your own from video/images with **Bring your own capture** above.
+> Project page + license: <https://jonbarron.info/mipnerf360/>.
+
 ### Under the hood / advanced
 
 `ttgs blackhole` is a thin wrapper over [`server/serve_blackhole.py`](server/serve_blackhole.py), which stands up
@@ -128,7 +156,7 @@ and routes the training stage to [`server/train_tt.py`](server/train_tt.py) — 
 (full `TrainingController` contract; **SH color** from `cfg.sh_degree` + **per-image masks** from frames.json;
 writes standard 3DGS `splat.ply` — deg-3 = 3 f_dc + 45 f_rest).
 
-Canonical env = the `~/tt-metal` tree (`v0.74-dev`) with its `python_env` venv. Custom kernels (`generic_op`)
+Canonical env = the shared `~/.ttvenv` (torch + ttnn from the `~/tt-metal` tree). Custom kernels (`generic_op`)
 need a one-time symlink the JIT include path omits on Blackhole:
 `ln -sf api/dataflow/dataflow_api.h ~/tt-metal/tt_metal/hw/inc/dataflow_api.h`.
 
@@ -136,7 +164,7 @@ need a one-time symlink the JIT include path omits on Blackhole:
 (`/proc/driver/tenstorrent/0/pids`). NOTE on this host: comfy runs a live SDXL server on board p150 — the probe
 avoids `import ttnn` so it won't contend; don't kill those PIDs blindly. Recover a wedged card with `tt-smi -r 0`.
 
-The raw milestone scripts run directly too, e.g. `~/tt-metal/python_env/bin/python docs/pathclear/gaussian_fit.py`.
+The raw milestone scripts run directly too, e.g. `~/.ttvenv/bin/python docs/pathclear/gaussian_fit.py`.
 
 ## Status
 
@@ -172,7 +200,7 @@ millions) and `docs/PERF_LOCALITY_PLAN.md` (data-locality / owner-reduce).
 
 
 
- TT_MAX_POINTS=50000 TT_SIZE=1600 TT_DEVICE_RESIDENT=1 ttgs blackhole work/nerf_data/stump --device-resident --output work/stump_test_v0
+ TT_MAX_POINTS=50000 TT_SIZE=1600 TT_DEVICE_RESIDENT=1 ttgs blackhole work/nerf_data/stump --device-resident --output work/stump_test_res0
 
  TT_MAX_POINTS=50000 TT_SIZE=1600 TT_DEVICE_BAREMETAL=1 ttgs blackhole work/nerf_data/stump --device-baremetal --output work/stump_test_bm0
 
@@ -219,3 +247,21 @@ A corrupt/invalid cmfwcfg can block boot — keep the raw backup; the re-encode 
 Confirm pyluwen's spi_write/encode_and_write actually unlocked SPI (fw ≥ 19.0 needs 0xC2/0xC3). If a write silently no-ops, send arc_msg(0xAA00|0xC2) before / 0xAA00|0xC3 after, or read-back-verify.
 vdd_max = 1000 only lifts the voltage clamp; tdc/tdp/thm clamps still apply. 1000 mV ≪ 1.3 V TSMC-6nm process max = electrically safe.
 Persistent across resets and (for boardcfg/ccfgovr) across FW reflashes — remember to restore when the Vmin campaign ends.
+
+
+
+
+
+
+
+
+
+
+
+# ── ttnn resident (aligned) ──
+TT_FAIR=1 TT_DEVICE_RESIDENT=1 TT_MAX_POINTS=50000 TT_SIZE=1600 \
+  ttgs blackhole work/nerf_data/stump --device-resident --output work/cmp_ttnn
+
+# ── bare-metal het (aligned) — start after the ttnn run stops ──
+TT_FAIR=1 TT_DEVICE_BAREMETAL=1 TT_MAX_POINTS=50000 TT_SIZE=1600 \
+  ttgs blackhole work/nerf_data/stump --device-baremetal --output work/cmp_bm

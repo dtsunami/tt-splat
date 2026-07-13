@@ -519,6 +519,15 @@ function initPipelineControls(id, opts) {
   h += '<button class="ctrl-lg" onclick="postCommand(\'save\')"'
      + ' data-tip-title="Save Checkpoint" data-tip-badge="both"'
      + ' data-tip="Write the current model to splat.ply right now. Works in every mode. (Set a Checkpoint Interval for periodic auto-saves.)">Save Checkpoint</button>';
+  h += '<button class="ctrl-lg" onclick="postCommand(\'set_loss\',{loss_type:\'l2\'})"'
+     + ' data-tip-title="Loss → L2 (MSE)" data-tip-badge="both"'
+     + ' data-tip="Hot-swap the live training objective to L2/MSE — matches the bare-metal x280 SSE objective for a fair path-vs-path A/B. Device-resident; no restart.">Loss: L2·MSE</button>';
+  h += '<button class="ctrl-lg" onclick="postCommand(\'set_loss\',{loss_type:\'l1_dssim\',lambda_dssim:0.2})"'
+     + ' data-tip-title="Loss → L1+D-SSIM" data-tip-badge="both"'
+     + ' data-tip="Hot-swap the live training objective to the 3DGS default (1-λ)·L1 + λ·(1-SSIM), λ=0.2. Device-resident; no restart.">Loss: L1+D-SSIM</button>';
+  h += '<button class="ctrl-lg" onclick="postCommand(\'set_loss\',{loss_type:\'l1\'})"'
+     + ' data-tip-title="Loss → L1" data-tip-badge="both"'
+     + ' data-tip="Hot-swap the live training objective to pure L1. Device-resident; no restart.">Loss: L1</button>';
   h += '</div>';
 
   // Camera pose nudging now lives on the render (🎮 Drive) and the /pose page —

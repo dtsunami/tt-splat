@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ttgs — compare</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/static/base.css">
+  <style>
+    :root { --bg:#0b0d10; --card:#121519; --line:#232830; --ink:#dbe1e8; --mut:#8b93a0; --accent:#2563eb; }
+    body { background: var(--bg); overflow: auto; }
+    #cmp { padding: 12px 16px 60px; display: flex; flex-direction: column; gap: 12px; max-width: 1600px; }
+
+    /* ── compact control bar ── */
+    .bar { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
+    .ctl { display: flex; align-items: center; gap: 6px; }
+    .ctl > label { color: var(--mut); font-size: 12px; }
+    select, input[type=text] {
+      background: #171b20; color: var(--ink); border: 1px solid var(--line); border-radius: 6px;
+      padding: 4px 8px; font: inherit; font-size: 13px; width: auto; min-width: 0;
+    }
+    select:hover { border-color: #3a424d; }
+    .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+    .seg button { width: auto; background: #171b20; color: var(--mut); border: 0; border-right: 1px solid var(--line);
+                  padding: 4px 11px; font: inherit; font-size: 12px; cursor: pointer; }
+    .seg button:last-child { border-right: 0; }
+    .seg button.on { background: var(--accent); color: #fff; }
+    .seg button:hover:not(.on) { background: #1e242b; color: var(--ink); }
+    .btn { width: auto; background: #171b20; color: var(--mut); border: 1px solid var(--line); border-radius: 6px;
+           padding: 4px 12px; font: inherit; font-size: 12px; cursor: pointer; }
+    .btn:hover { border-color: #3a424d; color: var(--ink); }
+
+    /* ── run chips (N runs, each a color) ── */
+    #runchips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .chip { display: inline-flex; align-items: center; gap: 6px; background: #171b20; border: 1px solid var(--line);
+            border-radius: 14px; padding: 3px 10px 3px 8px; font-size: 12.5px; color: var(--mut); cursor: pointer;
+            user-select: none; transition: border-color .12s, color .12s; }
+    .chip:hover { border-color: #3a424d; color: var(--ink); }
+    .chip.on { color: var(--ink); }
+    .chip .sw { width: 10px; height: 10px; border-radius: 3px; background: #333; flex: none; }
+    .chip .n { color: var(--mut); font-size: 11px; }
+
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+    .grid { display: grid; grid-template-columns: minmax(0,2.1fr) minmax(300px,1fr); gap: 12px; align-items: start; }
+    @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
+
+    /* ── chart ── */
+    #chart-wrap { position: relative; }
+    #chart { display: block; width: 100%; height: 340px; background: #0a0c0f; border: 1px solid var(--line);
+             border-radius: 8px; cursor: crosshair; }
+    #tip { position: absolute; pointer-events: none; z-index: 20; background: #0e1116ee; border: 1px solid #313842;
+           border-radius: 8px; padding: 8px 10px; font-size: 12px; color: var(--ink); min-width: 120px;
+           box-shadow: 0 6px 24px #000a; display: none; backdrop-filter: blur(3px); }
+    #tip .ts { color: var(--mut); font-size: 11px; margin-bottom: 5px; }
+    #tip .tr { display: flex; align-items: center; gap: 6px; white-space: nowrap; line-height: 1.5; }
+    #tip .tr .sw { width: 9px; height: 9px; border-radius: 2px; flex: none; }
+    #tip .tr .tv { margin-left: auto; font-variant-numeric: tabular-nums; font-weight: 600; }
+    #tip .thumbs { display: flex; gap: 4px; margin-top: 6px; }
+    #tip .thumbs figure { margin: 0; text-align: center; }
+    #tip .thumbs img { width: 96px; height: 72px; object-fit: cover; background: #000; border-radius: 4px;
+                       border: 1px solid #2a323c; display: block; }
+    #tip .thumbs figcaption { color: var(--mut); font-size: 9px; margin-top: 2px; max-width: 96px; overflow: hidden;
+                              text-overflow: ellipsis; white-space: nowrap; }
+
+    /* ── tables ── */
+    table.tbl { border-collapse: collapse; font-size: 12.5px; width: 100%; }
+    table.tbl th, table.tbl td { border-bottom: 1px solid var(--line); padding: 5px 9px; text-align: right;
+                                 font-variant-numeric: tabular-nums; }
+    table.tbl th { position: sticky; top: 0; background: var(--card); color: var(--mut); font-weight: 600; }
+    table.tbl th:first-child, table.tbl td:first-child { text-align: left; color: var(--mut); font-weight: 400; }
+    table.tbl tr:hover td { background: #171b20; }
+    table.tbl td.hi { color: #fff; }
+    .tbl-scroll { overflow-x: auto; }
+    .swx { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+
+    /* ── stacked stage bars ── */
+    .stbar { display: flex; height: 22px; border-radius: 5px; overflow: hidden; border: 1px solid var(--line); }
+    .stbar > span { height: 100%; }
+    .strow { display: grid; grid-template-columns: 120px 1fr 78px; gap: 8px; align-items: center; margin: 5px 0; }
+    .strow .lbl { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .strow .tot { text-align: right; font-size: 12px; color: var(--mut); font-variant-numeric: tabular-nums; }
+    .stlegend { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--mut); margin-top: 6px; }
+    .stlegend span .sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+
+    #verdict { font-size: 14px; line-height: 1.55; }
+    .muted { color: var(--mut); font-size: 12px; }
+    .ok { color: #4ade80; } .warn { color: #fbbf24; } .bad { color: #f87171; }
+    h4.sec { margin: 2px 0 6px; font-size: 12px; color: var(--mut); text-transform: uppercase; letter-spacing: .05em; }
+
+    /* ── qualitative filmstrip (N runs) ── */
+    #film { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 4px; }
+    .fcol { flex: 0 0 auto; width: 200px; }
+    .fcol h5 { margin: 0 0 4px; font-size: 12px; display: flex; align-items: center; gap: 5px; }
+    .fcol .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; }
+    .fcol img { width: 100%; aspect-ratio: 4/3; object-fit: cover; background: #0a0c0f; border: 1px solid var(--line);
+                border-radius: 4px; }
+    /* help tooltip */
+    [data-help] { position: relative; }
+    [data-help]:hover::after { content: attr(data-help); position: absolute; left: 0; top: 130%; z-index: 40;
+      background: #0e1116; border: 1px solid #313842; color: var(--ink); font-size: 11px; font-weight: 400;
+      padding: 6px 8px; border-radius: 6px; width: max-content; max-width: 280px; white-space: normal;
+      box-shadow: 0 6px 24px #000a; text-transform: none; letter-spacing: 0; pointer-events: none; }
+  </style>
+</head>
+<body>
+
+<div class="topbar">
+  <a href="/"><b>ttgs</b></a> <span class="sep">|</span>
+  <a href="/images">images</a> <span class="sep">|</span>
+  <a href="/training">training</a> <span class="sep">|</span>
+  <a href="/pose">🎮 pose</a> <span class="sep">|</span>
+  <a href="/densify">🌱 densify</a> <span class="sep">|</span>
+  <b>🆚 compare</b> <span class="sep">|</span>
+  <a href="/replay">⏮️ replay</a> <span class="sep">|</span>
+  <a href="/doe">🧪 DOE</a>
+  <span class="spacer"></span>
+</div>
+
+<div id="cmp">
+  <!-- run picker: click any run to add/remove it from the overlay (N runs) -->
+  <div class="card">
+    <div class="bar">
+      <span class="muted" data-help="Click runs to overlay them. Any number can be compared at once; the first selected is the fairness reference.">runs</span>
+      <div id="runchips"></div>
+      <span class="spacer"></span>
+      <button id="clearRuns" class="btn" data-help="Deselect every run">clear</button>
+    </div>
+  </div>
+
+  <!-- compact controls -->
+  <div class="bar">
+    <div class="ctl"><label data-help="The value plotted on the Y-axis. Quality metrics are recomputed host-side (objective-agnostic); stage-ms come from per-step device timings.">metric</label>
+      <select id="mMetric">
+        <optgroup label="quality">
+          <option value="psnr">PSNR (dB)</option>
+          <option value="loss">loss (train objective)</option>
+          <option value="l1">L1</option>
+          <option value="mse">MSE</option>
+        </optgroup>
+        <optgroup label="system">
+          <option value="n_gaussians">N gaussians</option>
+          <option value="st.step">ms / step</option>
+          <option value="st.tiles">tiles</option>
+        </optgroup>
+        <optgroup label="stage ms">
+          <option value="st.B">stage · B (project)</option>
+          <option value="st.bin">stage · bin</option>
+          <option value="st.raster">stage · raster</option>
+          <option value="st.loss">stage · loss</option>
+          <option value="st.A">stage · A (adam)</option>
+          <option value="st.D">stage · D</option>
+          <option value="st.C">stage · C</option>
+        </optgroup>
+      </select>
+    </div>
+    <div class="ctl"><label data-help="X-axis: training step, or approximate wall-clock seconds (from per-point timestamps, falling back to cumulative step latency).">x</label>
+      <div class="seg" id="mXaxis"><button data-x="step" class="on">step</button><button data-x="wall">wall≈</button></div>
+    </div>
+    <div class="ctl"><label data-help="Line chart of the metric over training, or a stacked per-stage ms breakdown (last logged point) — one bar per run.">view</label>
+      <div class="seg" id="mView"><button data-v="curves" class="on">curves</button><button data-v="stages">stages</button></div>
+    </div>
+    <div class="ctl"><label data-help="What the hover tooltip shows at each iteration: just the per-run values, or also the render / diff / ground-truth thumbnail from the nearest snapshot.">tooltip</label>
+      <select id="mTip">
+        <option value="value">value only</option>
+        <option value="render">value + render</option>
+        <option value="diff">value + diff</option>
+        <option value="gt">value + ground-truth</option>
+      </select>
+    </div>
+    <div class="ctl"><label data-help="Camera used for tooltip thumbnails and the filmstrip below. Only cameras with saved snapshots appear.">cam</label>
+      <select id="mCam"></select>
+    </div>
+    <div class="ctl"><label data-help="Smooth the plotted curve with a moving average — training curves are noisy per-step.">smooth</label>
+      <div class="seg" id="mSmooth"><button data-s="1" class="on">off</button><button data-s="5">5</button><button data-s="15">15</button></div>
+    </div>
+  </div>
+
+  <div class="card" id="verdict">select runs to compare…</div>
+
+  <div class="grid">
+    <div>
+      <div id="chart-wrap" class="card" style="padding:0">
+        <canvas id="chart"></canvas>
+        <div id="tip"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h4 class="sec">summary</h4>
+      <div class="tbl-scroll"><table class="tbl" id="sum"></table></div>
+      <h4 class="sec" style="margin-top:12px" data-help="Confounds that must match for an apples-to-apples A/B. Cells differing from the reference (first) run are flagged.">fairness</h4>
+      <div id="fairnote" class="muted" style="margin-bottom:6px"></div>
+      <div class="tbl-scroll"><table class="tbl" id="fair"></table></div>
+    </div>
+  </div>
+
+  <!-- per-stage breakdown (always visible, complements the 'stages' chart view) -->
+  <div class="card">
+    <h4 class="sec" data-help="Where each step's wall-time goes on-device, from the last logged point. Segments are ms; hover a segment for its value.">per-stage ms — last point</h4>
+    <div id="stages"></div>
+    <div class="stlegend" id="stleg"></div>
+  </div>
+
+  <!-- qualitative filmstrip across all selected runs -->
+  <div class="card">
+    <div class="bar">
+      <h4 class="sec" style="margin:0" data-help="Rendered result at a chosen step for every selected run, side by side (render + diff). Needs saved snapshots.">qualitative</h4>
+      <span class="spacer"></span>
+      <span class="muted">step</span>
+      <input type="range" id="stepSlider" min="0" max="0" value="0" style="flex:1;min-width:160px">
+      <span id="stepLabel" class="muted">—</span>
+    </div>
+    <div id="film" style="margin-top:8px"></div>
+    <div class="muted" style="margin-top:4px">left = render · right = diff heatmap · per column = one run</div>
+  </div>
+</div>
+
+<script>
+const PALETTE = ['#38bdf8','#fb923c','#4ade80','#f472b6','#a78bfa','#facc15','#22d3ee','#fb7185','#94a3b8','#34d399'];
+const j = async (u) => { try { const r = await fetch(u); return r.ok ? await r.json() : null; } catch { return null; } };
+const enc = encodeURIComponent;
+
+let RUNS = [];                 // [{name, telemetry_lines, snapshot_cams}]
+let SEL = [];                  // ordered selected run names
+const D = {};                  // name -> {points, snap:{cam:[steps]}, meta}
+let METRIC='psnr', XAXIS='step', VIEW='curves', TIPKIND='value', SMOOTH=1, CAM='';
+
+const colorOf = (name) => PALETTE[SEL.indexOf(name) % PALETTE.length];
+
+// ── metric accessors ──────────────────────────────────────────────────────────
+function getY(p) {
+  if (METRIC.startsWith('st.')) { const st = p.stage_timings || {}; return st[METRIC.slice(3)]; }
+  return p[METRIC];
+}
+const METRIC_FMT = { psnr:2, loss:4, l1:4, mse:4, n_gaussians:0, 'st.step':0, 'st.tiles':0,
+  'st.B':0,'st.bin':0,'st.raster':0,'st.loss':0,'st.A':0,'st.D':0,'st.C':0 };
+const fmtY = (v) => v==null||!isFinite(v) ? '—' : (+v).toLocaleString(undefined,{minimumFractionDigits:METRIC_FMT[METRIC]??2, maximumFractionDigits:METRIC_FMT[METRIC]??2});
+
+function xval(p, pts, i) {
+  if (XAXIS === 'step') return p.step || 0;
+  if (pts[0] && pts[0].t != null && p.t != null) return p.t - pts[0].t;
+  let w = 0; for (let k = 0; k <= i; k++) { const st = pts[k].stage_timings; w += (st && st.step) ? st.step : 0; }
+  return w / 1000;
+}
+function smooth(xy, n) {
+  if (n <= 1) return xy;
+  return xy.map((a, i) => { let s = 0, c = 0;
+    for (let k = Math.max(0, i - (n>>1)); k <= Math.min(xy.length - 1, i + (n>>1)); k++) { s += xy[k][1]; c++; }
+    return [a[0], s / c]; });
+}
+function series(name) {
+  const d = D[name]; if (!d || !d.points) return null;
+  const pts = d.points;
+  const xy = pts.map((p, i) => [xval(p, pts, i), getY(p), p.step]).filter(a => a[1] != null && isFinite(a[1]));
+  return { name, color: colorOf(name), xy: smooth(xy, SMOOTH) };
+}
+
+// ── nearest snapshot step for a run/cam ───────────────────────────────────────
+function nearestSnap(name, cam, step) {
+  const steps = (D[name] && D[name].snap[cam]) || []; if (!steps.length) return null;
+  let best = steps[0]; for (const s of steps) if (Math.abs(s - step) < Math.abs(best - step)) best = s;
+  return best;
+}
+const frameURL = (name, cam, step, kind) => `/run/${enc(name)}/frame?cam=${enc(cam)}&step=${step}&kind=${kind}`;
+
+// ── chart: curves or stacked stages ───────────────────────────────────────────
+let PLOT = null;   // last-drawn transform for hit-testing
+function drawChart() {
+  const c = document.getElementById('chart'), dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth, H = c.clientHeight; c.width = W*dpr; c.height = H*dpr;
+  const g = c.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0,0,W,H);
+  PLOT = null;
+  if (!SEL.length) { g.fillStyle='#555'; g.font='12px monospace'; g.fillText('select runs to compare', 14, 24); return; }
+  if (VIEW === 'stages') return drawStagesChart(g, W, H);
+
+  const S = SEL.map(series).filter(s => s && s.xy.length);
+  if (!S.length) { g.fillStyle='#555'; g.font='12px monospace'; g.fillText('no data for this metric', 14, 24); return; }
+  const xs = S.flatMap(s => s.xy.map(a=>a[0])), ys = S.flatMap(s => s.xy.map(a=>a[1]));
+  let x0=Math.min(...xs), x1=Math.max(...xs), y0=Math.min(...ys), y1=Math.max(...ys);
+  if (x1===x0) x1=x0+1; if (y1===y0) y1=y0+1;
+  const padL=52, padB=26, padT=16, padR=12;
+  const PX = x => padL + (x-x0)/(x1-x0)*(W-padL-padR), PY = y => H-padB - (y-y0)/(y1-y0)*(H-padB-padT);
+  g.strokeStyle='#1b2027'; g.fillStyle='#6b7480'; g.font='11px monospace';
+  for (let k=0;k<=4;k++){ const yy=y0+(y1-y0)*k/4, py=PY(yy); g.beginPath(); g.moveTo(padL,py); g.lineTo(W-padR,py); g.stroke();
+    g.textAlign='right'; g.fillText(fmtAxis(yy), padL-5, py+3); }
+  g.textAlign='left'; g.fillText(METRIC.replace('st.','stage·').toUpperCase(), padL, 11);
+  g.textAlign='center';
+  for (let k=0;k<=4;k++){ const xx=x0+(x1-x0)*k/4; g.fillText(fmtX(xx), PX(xx), H-9); }
+  for (const s of S) { g.strokeStyle=s.color; g.lineWidth=1.7; g.beginPath();
+    s.xy.forEach((a,i)=>{ const px=PX(a[0]), py=PY(a[1]); i?g.lineTo(px,py):g.moveTo(px,py); }); g.stroke(); }
+  PLOT = { S, PX, PY, x0, x1, y0, y1, padL, padR, W, H };
+}
+const fmtAxis = v => Math.abs(v)>=1000 ? (v/1000).toFixed(1)+'k' : (Math.abs(v)<1 ? v.toFixed(3) : v.toFixed(1));
+const fmtX = v => XAXIS==='step' ? (v>=1000?(v/1000).toFixed(1)+'k':v.toFixed(0)) : v.toFixed(0)+'s';
+
+const STAGE_KEYS = ['B','bin','raster','loss','A','D','C'];
+const STAGE_COL = { B:'#38bdf8', bin:'#a78bfa', raster:'#fb923c', loss:'#f472b6', A:'#4ade80', D:'#facc15', C:'#22d3ee' };
+function lastStage(name){ const p=(D[name]&&D[name].points||[]).slice().reverse().find(p=>p.stage_timings); return p?p.stage_timings:null; }
+function drawStagesChart(g, W, H) {
+  const rows = SEL.map(n => ({ n, st: lastStage(n) })).filter(r => r.st);
+  if (!rows.length) { g.fillStyle='#555'; g.fillText('no stage timings', 14, 24); return; }
+  const maxTot = Math.max(...rows.map(r => STAGE_KEYS.reduce((s,k)=>s+(r.st[k]||0),0)));
+  const padL=140, padR=70, barH=26, gap=16, top=20;
+  g.font='12px monospace';
+  rows.forEach((r,i) => {
+    const y = top + i*(barH+gap); let x = padL, tot=0;
+    g.fillStyle='#c7ced7'; g.textAlign='right'; g.fillText(r.n.length>16?r.n.slice(0,15)+'…':r.n, padL-8, y+barH/2+4);
+    for (const k of STAGE_KEYS) { const v=r.st[k]||0; tot+=v; const w=(v/maxTot)*(W-padL-padR);
+      if (w>0.5){ g.fillStyle=STAGE_COL[k]; g.fillRect(x,y,w,barH); } x+=w; }
+    g.fillStyle='#8b93a0'; g.textAlign='left'; g.fillText(tot.toFixed(0)+'ms', x+6, y+barH/2+4);
+  });
+  // legend
+  g.textAlign='left'; let lx=padL, ly=top+rows.length*(barH+gap)+6;
+  STAGE_KEYS.forEach(k=>{ g.fillStyle=STAGE_COL[k]; g.fillRect(lx,ly,10,10); g.fillStyle='#8b93a0'; g.fillText(k, lx+14, ly+9); lx+=44; });
+}
+
+// ── hover tooltip (values + optional thumbnails at that iteration) ─────────────
+function onMove(ev) {
+  const tip = document.getElementById('tip');
+  if (!PLOT || VIEW!=='curves') { tip.style.display='none'; drawChart(); return; }
+  const c = document.getElementById('chart'), rect = c.getBoundingClientRect();
+  const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+  const { S, PX, PY, x0, x1, padL, padR, W } = PLOT;
+  if (mx < padL || mx > W - padR) { tip.style.display='none'; drawChart(); return; }
+  const xv = x0 + (mx - padL)/(W - padL - padR)*(x1 - x0);
+  // nearest point per series
+  const hits = S.map(s => { let bi=0; for (let i=1;i<s.xy.length;i++) if (Math.abs(s.xy[i][0]-xv)<Math.abs(s.xy[bi][0]-xv)) bi=i;
+    return { name:s.name, color:s.color, x:s.xy[bi][0], y:s.xy[bi][1], step:s.xy[bi][2] }; }).filter(h=>h.y!=null);
+  if (!hits.length) { tip.style.display='none'; return; }
+  const step = hits[0].step;
+  drawChart();
+  // crosshair + dots
+  const g = c.getContext('2d'); const cx = PX(hits[0].x);
+  g.strokeStyle='#3a424d'; g.lineWidth=1; g.setLineDash([3,3]); g.beginPath(); g.moveTo(cx,PLOT.padT||14); g.lineTo(cx,PLOT.H-26); g.stroke(); g.setLineDash([]);
+  for (const h of hits){ g.fillStyle=h.color; g.beginPath(); g.arc(PX(h.x),PY(h.y),3.2,0,7); g.fill(); }
+  // html tooltip
+  let html = `<div class="ts">step ${step?.toLocaleString?.() ?? step} · ${XAXIS==='wall'?fmtX(hits[0].x):'iteration'}</div>`;
+  for (const h of hits) html += `<div class="tr"><span class="sw" style="background:${h.color}"></span>${h.name}<span class="tv">${fmtY(h.y)}</span></div>`;
+  if (TIPKIND !== 'value' && CAM) {
+    let thumbs = '';
+    for (const h of hits) { const ss = nearestSnap(h.name, CAM, step);
+      if (ss != null) thumbs += `<figure><img src="${frameURL(h.name,CAM,ss,TIPKIND)}"><figcaption style="color:${h.color}">${h.name} @${ss}</figcaption></figure>`; }
+    if (thumbs) html += `<div class="thumbs">${thumbs}</div>`;
+  }
+  tip.innerHTML = html; tip.style.display='block';
+  const tw = tip.offsetWidth, tx = Math.min(mx + 16, W - tw - 8);
+  tip.style.left = Math.max(4, tx) + 'px'; tip.style.top = Math.max(4, my + 12) + 'px';
+}
+
+// ── summary + fairness tables (N columns) ─────────────────────────────────────
+const _med = a => { const s = a.filter(x => x!=null && isFinite(x)).sort((x,y)=>x-y); return s.length ? s[Math.floor(s.length/2)] : null; };
+const _tail = (pts, key, k) => _med(pts.slice(-k).map(p => p[key]));   // median of last k — robust to a noisy final step
+function stat(name) {
+  const d = D[name]; if (!d || !d.points || !d.points.length) return null;
+  const pts = d.points, last = pts[pts.length-1];
+  const stepMs = pts.map(p=>p.stage_timings&&p.stage_timings.step).filter(x=>x).sort((a,b)=>a-b);
+  const K = Math.min(10, pts.length);
+  return { finalPsnr: _tail(pts,'psnr',K), finalLoss: _tail(pts,'loss',K), n:last.n_gaussians,
+           msStep: stepMs.length?stepMs[Math.floor(stepMs.length/2)]:null, steps:last.step,
+           l1: _tail(pts,'l1',K), mse: _tail(pts,'mse',K), stage:last.stage_timings||{} };
+}
+function drawSummary() {
+  const t = document.getElementById('sum');
+  if (!SEL.length) { t.innerHTML=''; return; }
+  const st = SEL.map(n => ({ n, s: stat(n) }));
+  const head = `<tr><th>metric</th>${st.map(x=>`<th><span class="swx" style="background:${colorOf(x.n)}"></span>${x.n.length>10?x.n.slice(0,9)+'…':x.n}</th>`).join('')}</tr>`;
+  const bestHi = (vals, hi) => { const nums=vals.filter(v=>v!=null); if(!nums.length)return -1; return vals.indexOf(hi?Math.max(...nums):Math.min(...nums)); };
+  const row = (lbl, key, dec, hiBest) => {
+    const vals = st.map(x => x.s ? x.s[key] : null);
+    const bi = bestHi(vals, hiBest);
+    return `<tr><td>${lbl}</td>${vals.map((v,i)=>`<td class="${i===bi?'hi':''}">${v==null?'—':(+v).toLocaleString(undefined,{minimumFractionDigits:dec,maximumFractionDigits:dec})}</td>`).join('')}</tr>`;
+  };
+  t.innerHTML = head + row('final PSNR dB','finalPsnr',2,true) + row('final loss','finalLoss',4,false)
+    + row('final L1','l1',4,false) + row('final MSE','mse',4,false)
+    + row('ms / step','msStep',0,false) + row('N gaussians','n',0,false) + row('steps logged','steps',0,true);
+}
+
+const CONFOUNDS = [['loss','loss objective'],['sh_degree','SH degree'],['aa','anti-alias'],['scale_band','scale-band'],
+  ['grad_clip','grad clip'],['proj_sanitize','proj floors'],['skip_nan','skip-NaN'],['size','resolution'],['n_init','init N']];
+function drawFairness() {
+  const fair = document.getElementById('fair'), note = document.getElementById('fairnote');
+  const metas = SEL.map(n => D[n] && D[n].meta || {});
+  const anyMeta = metas.some(m => Object.keys(m).length);
+  if (!SEL.length) { fair.innerHTML=''; note.textContent=''; return; }
+  if (!anyMeta) { fair.innerHTML=''; note.innerHTML='<span class="muted">no meta.json — these runs predate the fairness fingerprint. Re-run to record it.</span>'; return; }
+  const ref = metas[0];
+  let totalMism = 0;
+  const head = `<tr><th>confound</th>${SEL.map(n=>`<th><span class="swx" style="background:${colorOf(n)}"></span>${n.length>8?n.slice(0,7)+'…':n}</th>`).join('')}</tr>`;
+  let rows = '';
+  for (const [k,lbl] of CONFOUNDS) {
+    if (metas.every(m => m[k]==null)) continue;
+    let rowMism = false;
+    const cells = SEL.map((n,i) => { const v = metas[i][k]; const same = String(v)===String(ref[k]);
+      if (i>0 && !same) { rowMism = true; } return `<td class="${i>0&&!same?'':''}" style="${i>0&&!same?'color:#fbbf24':''}">${v??'—'}</td>`; }).join('');
+    if (rowMism) totalMism++;
+    rows += `<tr><td>${lbl}</td>${cells}</tr>`;
+  }
+  fair.innerHTML = head + rows;
+  note.innerHTML = totalMism===0
+    ? '<span class="ok">✓ all confounds match the reference — apples-to-apples; metric gaps are real backend numerics</span>'
+    : `<span class="warn">⚠ ${totalMism} confound${totalMism>1?'s':''} differ from the reference (yellow) — gaps are partly a confound, not pure numerics</span>`;
+}
+
+function drawVerdict() {
+  const v = document.getElementById('verdict');
+  if (SEL.length < 1) { v.textContent = 'select runs to compare…'; return; }
+  const st = SEL.map(n => ({ n, s: stat(n) })).filter(x => x.s && x.s.finalPsnr != null);
+  if (!st.length) { v.innerHTML = '<span class="muted">selected runs have no PSNR telemetry yet</span>'; return; }
+  st.sort((a,b) => b.s.finalPsnr - a.s.finalPsnr);
+  const best = st[0], worst = st[st.length-1], spread = best.s.finalPsnr - worst.s.finalPsnr;
+  let msg = `<b>${st.length}</b> run${st.length>1?'s':''} · best <b style="color:${colorOf(best.n)}">${best.n}</b> @ <b>${best.s.finalPsnr.toFixed(2)} dB</b>`;
+  if (st.length > 1) {
+    msg += spread < 0.5 ? ` · <span class="ok">all within ${spread.toFixed(2)} dB — ON PAR</span>`
+                        : ` · spread <b class="warn">${spread.toFixed(2)} dB</b> to ${worst.n}`;
+    // fastest
+    const sp = SEL.map(n=>({n,s:stat(n)})).filter(x=>x.s&&x.s.msStep).sort((a,b)=>a.s.msStep-b.s.msStep);
+    if (sp.length>1) msg += ` · fastest <b style="color:${colorOf(sp[0].n)}">${sp[0].n}</b> @ ${sp[0].s.msStep.toFixed(0)}ms/step`;
+  }
+  v.innerHTML = msg;
+}
+
+// ── stacked per-stage bars (below chart) ──────────────────────────────────────
+function drawStages() {
+  const host = document.getElementById('stages'), leg = document.getElementById('stleg');
+  if (!SEL.length) { host.innerHTML=''; leg.innerHTML=''; return; }
+  const rows = SEL.map(n => ({ n, st: lastStage(n) }));
+  const maxTot = Math.max(1, ...rows.map(r => r.st ? STAGE_KEYS.reduce((s,k)=>s+(r.st[k]||0),0) : 0));
+  host.innerHTML = rows.map(r => {
+    if (!r.st) return `<div class="strow"><div class="lbl"><span class="swx" style="background:${colorOf(r.n)}"></span>${r.n}</div><div class="muted">no stage timings</div><div></div></div>`;
+    const tot = STAGE_KEYS.reduce((s,k)=>s+(r.st[k]||0),0);
+    const segs = STAGE_KEYS.map(k => { const v=r.st[k]||0; if (!v) return '';
+      return `<span title="${k}: ${v.toFixed(0)}ms" style="width:${v/maxTot*100}%;background:${STAGE_COL[k]}"></span>`; }).join('');
+    return `<div class="strow"><div class="lbl"><span class="swx" style="background:${colorOf(r.n)}"></span>${r.n}</div>`
+         + `<div class="stbar">${segs}</div><div class="tot">${tot.toFixed(0)} ms</div></div>`;
+  }).join('');
+  leg.innerHTML = STAGE_KEYS.map(k=>`<span><span class="sw" style="background:${STAGE_COL[k]}"></span>${k}</span>`).join('');
+}
+
+// ── qualitative filmstrip ─────────────────────────────────────────────────────
+function allCams() { const s = new Set(); for (const n of SEL) for (const c of Object.keys(D[n]?.snap||{})) s.add(c); return [...s]; }
+function setupCams() {
+  const cams = allCams(), sel = document.getElementById('mCam');
+  const prev = sel.value; sel.innerHTML = cams.map(c=>`<option>${c}</option>`).join('');
+  if (cams.includes(prev)) sel.value = prev; CAM = sel.value || '';
+  updateSlider();
+}
+function updateSlider() {
+  const sl = document.getElementById('stepSlider');
+  const steps = new Set(); for (const n of SEL) for (const s of (D[n]?.snap[CAM]||[])) steps.add(s);
+  const arr = [...steps].sort((a,b)=>a-b); sl._steps = arr; sl.max = Math.max(0, arr.length-1);
+  if (+sl.value > sl.max) sl.value = sl.max; drawFilm();
+}
+function drawFilm() {
+  const film = document.getElementById('film'), sl = document.getElementById('stepSlider');
+  const step = (sl._steps||[])[+sl.value] ?? 0;
+  document.getElementById('stepLabel').textContent = CAM ? ('step ' + step) : '—';
+  film.innerHTML = SEL.map(n => {
+    const has = (D[n]?.snap[CAM]||[]).includes(step);
+    const r = has ? `<img src="${frameURL(n,CAM,step,'render')}">` : `<img style="opacity:.12">`;
+    const df = has ? `<img src="${frameURL(n,CAM,step,'diff')}">` : `<img style="opacity:.12">`;
+    return `<div class="fcol"><h5><span class="swx" style="background:${colorOf(n)}"></span>${n}</h5><div class="pair">${r}${df}</div></div>`;
+  }).join('');
+}
+
+// ── data loading ──────────────────────────────────────────────────────────────
+async function loadRun(name) {
+  if (D[name]) return;
+  const [tel, snap, meta] = await Promise.all([
+    j(`/run/${enc(name)}/telemetry`), j(`/run/${enc(name)}/snapshots`), j(`/run/${enc(name)}/meta`)]);
+  D[name] = { points: (tel&&tel.points)||[], snap: (snap&&snap.cams)||{}, meta: meta||{} };
+}
+async function toggleRun(name) {
+  const i = SEL.indexOf(name);
+  if (i >= 0) SEL.splice(i, 1); else { SEL.push(name); await loadRun(name); }
+  renderChips(); redraw(); setupCams();
+}
+function renderChips() {
+  document.getElementById('runchips').innerHTML = RUNS.map(r => {
+    const on = SEL.includes(r.name); const col = on ? colorOf(r.name) : '#333';
+    return `<span class="chip ${on?'on':''}" data-run="${r.name}"><span class="sw" style="background:${col}"></span>${r.name} <span class="n">${r.telemetry_lines}pt</span></span>`;
+  }).join('');
+  document.querySelectorAll('.chip').forEach(c => c.onclick = () => toggleRun(c.dataset.run));
+}
+function redraw() { drawChart(); drawSummary(); drawFairness(); drawVerdict(); drawStages(); }
+
+async function loadRuns() {
+  const r = await j('/runs'); RUNS = (r && r.runs) || [];
+  renderChips();
+  // auto-select the two most recent by default
+  const withTel = RUNS.filter(x => x.telemetry_lines > 0).slice(-2);
+  for (const x of withTel) { SEL.push(x.name); await loadRun(x.name); }
+  renderChips(); redraw(); setupCams();
+}
+
+// ── control wiring ────────────────────────────────────────────────────────────
+document.getElementById('mMetric').onchange = e => { METRIC = e.target.value; drawChart(); };
+document.getElementById('mTip').onchange = e => { TIPKIND = e.target.value; };
+document.getElementById('mCam').onchange = e => { CAM = e.target.value; updateSlider(); };
+document.getElementById('stepSlider').oninput = drawFilm;
+document.getElementById('clearRuns').onclick = () => { SEL = []; renderChips(); redraw(); setupCams(); };
+function segWire(id, apply) { document.querySelectorAll(`#${id} button`).forEach(b => b.onclick = () => {
+  document.querySelectorAll(`#${id} button`).forEach(x=>x.classList.remove('on')); b.classList.add('on'); apply(b); }); }
+segWire('mXaxis', b => { XAXIS = b.dataset.x; drawChart(); });
+segWire('mView',  b => { VIEW = b.dataset.v; drawChart(); });
+segWire('mSmooth',b => { SMOOTH = +b.dataset.s; drawChart(); });
+const cv = document.getElementById('chart');
+cv.addEventListener('mousemove', onMove);
+cv.addEventListener('mouseleave', () => { document.getElementById('tip').style.display='none'; drawChart(); });
+window.addEventListener('resize', () => { drawChart(); });
+loadRuns();
+</script>
+</body>
+</html>

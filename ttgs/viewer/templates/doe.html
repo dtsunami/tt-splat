@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ttgs — DOE / runarg builder</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/static/base.css">
+  <style>
+    :root { --bg:#0b0d10; --card:#121519; --line:#232830; --ink:#dbe1e8; --mut:#8b93a0; --accent:#2563eb; }
+    body { background: var(--bg); overflow: auto; }
+    #doe { padding: 0 16px 60px; max-width: 1200px; }
+    select, input { background:#171b20; color:var(--ink); border:1px solid var(--line); border-radius:6px;
+                    padding:4px 8px; font:inherit; font-size:13px; width:auto; }
+    select:hover, input:hover { border-color:#3a424d; }
+    input[type=number] { width: 90px; } input[type=text] { min-width: 160px; }
+
+    /* sticky generated command */
+    #cmdbar { position: sticky; top: 0; z-index: 30; background: var(--bg); padding: 12px 0 8px; }
+    #cmd { background:#0a0c0f; border:1px solid var(--line); border-radius:8px; padding:12px 14px; font:13px/1.6 monospace;
+           color:#c7f0c7; white-space:pre-wrap; word-break:break-all; position:relative; min-height:22px; }
+    #cmd .env { color:#7dd3fc; } #cmd .cli { color:#86efac; } #cmd .val { color:#fbbf24; }
+    #copy { position:absolute; top:8px; right:8px; }
+    button { width:auto; background:#171b20; color:var(--ink); border:1px solid var(--line); border-radius:6px;
+             padding:5px 12px; font:inherit; font-size:12px; cursor:pointer; }
+    button:hover { border-color:#3a424d; } button.pri { background:var(--accent); border-color:var(--accent); color:#fff; }
+    button.pri:hover { background:#1d4ed8; }
+
+    .bar { display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin: 10px 0; }
+    .bar label { color:var(--mut); font-size:12px; }
+    .presets { display:flex; gap:6px; flex-wrap:wrap; }
+
+    .cat { border:1px solid var(--line); border-radius:8px; margin: 10px 0; overflow:hidden; }
+    .cat > summary { cursor:pointer; padding:9px 12px; background:var(--card); font-size:13px; font-weight:600;
+                     color:var(--ink); display:flex; align-items:center; gap:8px; list-style:none; }
+    .cat > summary::-webkit-details-marker { display:none; }
+    .cat > summary .cnt { color:var(--mut); font-weight:400; font-size:11px; }
+    .cat > summary .tw { color:var(--accent); font-weight:400; font-size:11px; margin-left:auto; }
+    .knob { display:grid; grid-template-columns: 260px 1fr 150px 60px; gap:10px; align-items:center;
+            padding:7px 12px; border-top:1px solid var(--line); font-size:13px; }
+    .knob:hover { background:#141820; }
+    .knob.changed { background:#121a12; }
+    .knob .nm { font-family:monospace; font-size:12.5px; color:var(--ink); display:flex; align-items:center; gap:6px; }
+    .knob .applies { font-size:9px; padding:1px 5px; border-radius:8px; border:1px solid var(--line); color:var(--mut); }
+    .knob .desc { color:var(--mut); font-size:11.5px; line-height:1.4; }
+    .knob .def { color:var(--mut); font-size:11px; font-family:monospace; text-align:right; }
+    .knob .rst { visibility:hidden; }
+    .knob.changed .rst { visibility:visible; }
+    .toggle { position:relative; width:38px; height:20px; border-radius:11px; background:#2a323c; cursor:pointer; border:0; padding:0; }
+    .toggle.on { background:var(--accent); } .toggle .k { position:absolute; top:2px; left:2px; width:16px; height:16px;
+      border-radius:50%; background:#fff; transition:left .12s; } .toggle.on .k { left:20px; }
+    .info { color:var(--mut); cursor:help; font-size:11px; border:1px solid var(--line); border-radius:50%;
+            width:15px; height:15px; display:inline-flex; align-items:center; justify-content:center; position:relative; }
+    .info:hover::after { content: attr(data-tip); position:absolute; left:0; top:130%; z-index:50; width:320px; max-width:70vw;
+      background:#0e1116; border:1px solid #313842; color:var(--ink); font-size:11px; font-weight:400; line-height:1.5;
+      padding:8px 10px; border-radius:6px; white-space:normal; box-shadow:0 6px 24px #000a; font-family:sans-serif; }
+    .muted { color:var(--mut); font-size:12px; }
+    #status { color:var(--mut); font-size:12px; padding:20px 0; }
+  </style>
+</head>
+<body>
+
+<div class="topbar">
+  <a href="/"><b>ttgs</b></a> <span class="sep">|</span>
+  <a href="/training">training</a> <span class="sep">|</span>
+  <a href="/compare">🆚 compare</a>
+  <a href="/replay">⏮️ replay</a> <span class="sep">|</span>
+  <b>🧪 DOE</b>
+  <span class="spacer"></span>
+</div>
+
+<div id="doe">
+  <div id="cmdbar">
+    <div id="cmd"><button id="copy">copy</button><span id="cmdtext" class="muted">building command…</span></div>
+  </div>
+
+  <div class="bar">
+    <label>backend</label>
+    <select id="backend">
+      <option value="resident">ttnn-resident (--device-resident)</option>
+      <option value="baremetal">bare-metal het (--device-baremetal)</option>
+    </select>
+    <label>dataset</label><input type="text" id="dataset" value="work/nerf_data/stump">
+    <label>output</label><input type="text" id="output" value="work/run1">
+    <label>steps</label><input type="number" id="steps" value="30000" step="1000">
+    <label>port</label><input type="number" id="port" value="7860">
+  </div>
+
+  <div class="bar">
+    <label>presets</label>
+    <div class="presets" id="presets">
+      <button data-preset="default">default</button>
+      <button data-preset="fair_l2" data-tip="TT_FAIR=1 TT_LOSS=l2 — common-feature floor at L2">fair A/B · L2</button>
+      <button data-preset="fair_l1" data-tip="TT_FAIR=1 TT_LOSS=l1 — common-feature floor at L1">fair A/B · L1</button>
+      <button data-preset="quality" data-tip="l1_dssim, densify on, AA on — best quality (ttnn)">best quality</button>
+    </div>
+    <span class="spacer"></span>
+    <label>filter</label><input type="text" id="filter" placeholder="name / description…">
+    <button id="showChanged">only changed</button>
+  </div>
+
+  <div id="status">loading knob catalog…</div>
+  <div id="knobs"></div>
+</div>
+
+<script>
+const CAT_ORDER = ['objective','densify','color-sh','stability','rendering','performance','overclock','backend','pose','dashboard-output','diagnostics','misc'];
+const CAT_LABEL = { 'objective':'🎯 objective / loss','densify':'🌱 densification','color-sh':'🎨 color / SH','stability':'🛡️ stability / anti-NaN',
+  'rendering':'🖼️ rendering','performance':'⚡ performance','overclock':'🔥 overclock','backend':'🧩 backend / device','pose':'🎮 pose-opt',
+  'dashboard-output':'📊 dashboard / output','diagnostics':'🔬 diagnostics','misc':'· misc' };
+let CATALOG = [];          // [{name,default,kind,values,category,applies,summary,detail,file}]
+const STATE = {};          // name -> current string value
+let onlyChanged = false;
+
+const el = (id) => document.getElementById(id);
+const backend = () => el('backend').value;
+const appliesToBackend = (a) => a === 'both' || a === 'host' || a === (backend() === 'resident' ? 'ttnn' : 'baremetal');
+const norm = (v) => (v == null ? '' : String(v)).trim();
+const isChanged = (v) => norm(STATE[v.name]) !== '' && norm(STATE[v.name]) !== norm(v.default);
+
+// ── command generation (only non-default knobs) ───────────────────────────────
+function buildCmd() {
+  const envs = CATALOG.filter(v => appliesToBackend(v.applies) && isChanged(v)
+      && v.name !== 'TT_DEVICE_RESIDENT' && v.name !== 'TT_DEVICE_BAREMETAL')
+    .map(v => `${v.name}=${STATE[v.name]}`);
+  const dev = backend() === 'resident' ? '--device-resident' : '--device-baremetal';
+  const ds = norm(el('dataset').value) || 'work/scene', out = norm(el('output').value) || 'work/run';
+  const steps = +el('steps').value, port = +el('port').value;
+  let cli = `ttgs blackhole ${ds} ${dev} --output ${out}`;
+  if (steps && steps !== 30000) cli += ` --steps ${steps}`;
+  if (port && port !== 7860) cli += ` --port ${port}`;
+  const envHtml = envs.map(e => { const [k,val] = e.split('='); return `<span class="env">${k}</span>=<span class="val">${val}</span>`; }).join(' ');
+  const plain = (envs.length ? envs.join(' ') + ' ' : '') + cli;
+  el('cmdtext').innerHTML = (envHtml ? envHtml + ' \\\n  ' : '') + `<span class="cli">${cli}</span>`;
+  el('cmd').dataset.plain = plain;
+}
+
+// ── render knobs grouped by category ──────────────────────────────────────────
+function control(v) {
+  const cur = STATE[v.name] ?? v.default;
+  if (v.kind === 'flag') {
+    const on = norm(cur) === '1';
+    return `<button class="toggle ${on?'on':''}" data-flag="${v.name}"><span class="k"></span></button>`;
+  }
+  if (v.kind === 'enum' && (v.values||[]).length) {
+    return `<select data-name="${v.name}">${v.values.map(o=>`<option ${norm(o)===norm(cur)?'selected':''}>${o}</option>`).join('')}</select>`;
+  }
+  const t = v.kind === 'int' || v.kind === 'float' ? 'number' : 'text';
+  const stp = v.kind === 'float' ? ' step="any"' : '';
+  return `<input type="${t}"${stp} data-name="${v.name}" value="${cur ?? ''}" placeholder="${v.default ?? ''}">`;
+}
+function render() {
+  const f = norm(el('filter').value).toLowerCase();
+  const shown = CATALOG.filter(v => appliesToBackend(v.applies)
+    && (!f || v.name.toLowerCase().includes(f) || (v.summary||'').toLowerCase().includes(f))
+    && (!onlyChanged || isChanged(v)));
+  const byCat = {}; for (const v of shown) (byCat[v.category] || (byCat[v.category] = [])).push(v);
+  const cats = CAT_ORDER.filter(c => byCat[c]).concat(Object.keys(byCat).filter(c => !CAT_ORDER.includes(c)));
+  el('status').style.display = shown.length ? 'none' : 'block';
+  if (!shown.length) { el('status').textContent = CATALOG.length ? 'no knobs match the filter' : 'catalog not built yet'; el('knobs').innerHTML=''; return; }
+  el('knobs').innerHTML = cats.map(c => {
+    const vs = byCat[c].sort((a,b)=>a.name.localeCompare(b.name));
+    const chg = vs.filter(isChanged).length;
+    const rows = vs.map(v => {
+      const tip = `${v.summary||''}${v.detail?'\n\n'+v.detail:''}${v.file?'\n\n['+v.file+']':''}`.replace(/"/g,'&quot;');
+      return `<div class="knob ${isChanged(v)?'changed':''}" data-row="${v.name}">
+        <div class="nm"><span class="info" data-tip="${tip}">i</span>${v.name}<span class="applies">${v.applies}</span></div>
+        <div class="desc">${v.summary||''}</div>
+        <div>${control(v)}</div>
+        <div style="display:flex;gap:6px;align-items:center;justify-content:flex-end">
+          <span class="def" title="default">${v.default===''?'—':v.default}</span>
+          <button class="rst" data-reset="${v.name}" title="reset to default">↺</button></div>
+      </div>`;
+    }).join('');
+    return `<details class="cat" open><summary>${CAT_LABEL[c]||c} <span class="cnt">${vs.length}</span>${chg?`<span class="tw">${chg} changed</span>`:''}</summary>${rows}</details>`;
+  }).join('');
+  wireKnobs();
+  buildCmd();
+}
+function wireKnobs() {
+  el('knobs').querySelectorAll('[data-name]').forEach(inp => inp.oninput = () => { STATE[inp.dataset.name] = inp.value; markRow(inp.dataset.name); buildCmd(); });
+  el('knobs').querySelectorAll('[data-flag]').forEach(b => b.onclick = () => {
+    const n = b.dataset.flag; STATE[n] = (norm(STATE[n] ?? catOf(n).default) === '1') ? '0' : '1';
+    b.classList.toggle('on', STATE[n]==='1'); markRow(n); buildCmd(); });
+  el('knobs').querySelectorAll('[data-reset]').forEach(b => b.onclick = () => { const n=b.dataset.reset; STATE[n]=catOf(n).default; render(); });
+}
+const catOf = (n) => CATALOG.find(v => v.name === n) || {default:''};
+function markRow(n) { const v = catOf(n), row = el('knobs').querySelector(`[data-row="${n}"]`); if (row) row.classList.toggle('changed', isChanged(v)); }
+
+// ── presets ───────────────────────────────────────────────────────────────────
+const PRESETS = {
+  default: {},
+  fair_l2: { TT_FAIR:'1', TT_LOSS:'l2' },
+  fair_l1: { TT_FAIR:'1', TT_LOSS:'l1' },
+  quality: { TT_LOSS:'l1_dssim', TT_DENSIFY:'1', TT_AA:'1' },
+};
+function applyPreset(name) {
+  for (const v of CATALOG) STATE[v.name] = v.default;           // reset all to default
+  for (const [k,val] of Object.entries(PRESETS[name]||{})) STATE[k] = val;
+  render();
+}
+
+// ── load catalog ──────────────────────────────────────────────────────────────
+async function load() {
+  let cat = null;
+  try { const r = await fetch('/static/env_catalog.json'); if (r.ok) cat = await r.json(); } catch {}
+  CATALOG = (cat && (cat.vars || cat)) || [];
+  for (const v of CATALOG) { v.default = norm(v.default); STATE[v.name] = v.default; }
+  if (!CATALOG.length) { el('status').textContent = 'knob catalog not found (/static/env_catalog.json) — it is generated from source; ask Claude to (re)build it.'; return; }
+  render();
+}
+el('backend').onchange = render;
+el('filter').oninput = render;
+el('showChanged').onclick = () => { onlyChanged = !onlyChanged; el('showChanged').classList.toggle('pri', onlyChanged); render(); };
+['dataset','output','steps','port'].forEach(id => el(id).oninput = buildCmd);
+el('presets').querySelectorAll('[data-preset]').forEach(b => b.onclick = () => applyPreset(b.dataset.preset));
+el('copy').onclick = () => { navigator.clipboard?.writeText(el('cmd').dataset.plain || ''); el('copy').textContent='copied'; setTimeout(()=>el('copy').textContent='copy',1200); };
+load();
+</script>
+</body>
+</html>
